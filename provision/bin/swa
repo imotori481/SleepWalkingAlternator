@@ -159,6 +159,8 @@ work() {
         gate "基本設計を書き直した。'swa approve' か 'swa reject <コメント>'" ;;
       approve-basic)
         call "基本設計の承認" basic approve --by "$by"
+        # Rust なら、基本設計のクレートをここで1回だけ取りに行く。ほかの言語では何もしない。
+        call "クレートの取得" crates fetch
         call "詳細設計" modules draft --by "$by"
         gate "$MIDSTREAM_GATE" ;;
       redraft-modules)
@@ -403,6 +405,21 @@ remove_project() {
   ADMIN_USER="$admin" bash "$PROJECT_SH" remove "$name"
 }
 
+# Rust のツールチェーンの版を足す。rustup が取りに行くので数分かかる。走行と同じく一時
+# ユニットで裏に回し、出力は rust-toolchain.log に書く。ダッシュボードの「Rust」が
+# 終わったかと末尾を読む（swa_dash.py の rust_toolchains）。root で動く（cmd_dash から呼ぶ）。
+install_rust_toolchain() {
+  local version="$1" log="$LOGS/rust-toolchain.log"
+  running && die "走っている間は入れられない。先に止める"
+  switching && die "プロジェクトを切り替えている。終わるのを待つ"
+  systemctl is-active --quiet swa-rust-toolchain && die "もう入れている。終わるのを待つ"
+  : > "$log"
+  systemd-run --quiet --collect --unit=swa-rust-toolchain --working-directory=/tmp \
+    --property=StandardOutput="append:$log" --property=StandardError="append:$log" \
+    bash "$ENGINE/provision/38-rust.sh" toolchain "$version"
+  echo "Rust $version を裏で入れ始めた。数分かかる"
+}
+
 # ホストの swa-unity-refs が保守ユーザーのホームに scp した tar を、Unity の参照として
 # 置く。tar の中身は swa-project.sh が確かめる。root で動く（cmd_dash から呼ぶ）。
 place_unity_refs() {
@@ -444,6 +461,7 @@ cmd_dash() {
     init)     init_project "${req[1]}" "${req[2]}" "${req[3]}" "${req[4]}" "$admin" ;;
     remove)   remove_project "${req[1]}" "$admin" ;;
     unity-refs) place_unity_refs "${req[1]}" "$admin" ;;
+    rust-toolchain) install_rust_toolchain "${req[1]}" ;;
     *)        die "知らない操作: $action" ;;
   esac
 }
@@ -530,6 +548,7 @@ usage() {
      [--framework <持ち込む先>]
                     仕様書を置き、プランナーに基本設計を書かせる。モードは new（新しい
                     コードを作る）か existing（既存のコードに手を入れる）で、省けない。
+                    言語は python、typescript、csharp、cpp、rust
                     --approval を省くと manual。持ち込む先を省くと言語の既定になる
   auto [manual|auto]
                     Auto/Manual を切り替える。Auto は上流と中段のせきと下流の失敗を

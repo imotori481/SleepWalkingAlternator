@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ループのランナー。v1 で、捨てる前提で書いてある。
 
-    sudo -u runner python3 /srv/loop/runner/loop.py run --all
+    sudo -u runner python3 /srv/swa/runner/swa.py run --all
 
 RUNNER_SPEC が述べる、関門を強制する層。エージェントではなく普通の
 プログラムで、そこが要点だ。関門に価値があるのは、判断をしないからだ。
@@ -37,26 +37,27 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-LOOP = Path("/srv/loop")
-PROJECT = LOOP / "project"
+SWA = Path("/srv/swa")
+PROJECT = SWA / "project"
 PLAN = PROJECT / "plan"
 
 # 書き込みの柵の場所。プロジェクトごとに決まる（Unity はコードを Assets/ の下に
-# 置く）。loop-project.sh が /srv/loop/layout.json を今のプロジェクトのものへの
+# 置く）。swa-project.sh が /srv/swa/layout.json を今のプロジェクトのものへの
 # リンクにする。root の所有なので、ランナーもソルバーも書き換えられない。無ければ
 # src/ と tests/。
-LAYOUT_FILE = LOOP / "layout.json"
+LAYOUT_FILE = SWA / "layout.json"
 LAYOUT_DEFAULT = {"src": "src", "tests": "tests"}
 # 柵にしてはならない場所。ランナーの持ち物か、凍結したツールチェーンだ。
 LAYOUT_RESERVED = {".git", "plan", ".runner", ".venv", "node_modules", "docs", "ac"}
 
 
 def layout_problems(layout: object) -> list[str]:
-    """柵の場所として使えない理由。使えるなら空。loop-project.sh と同じ規則。"""
+    """柵の場所として使えない理由。使えるなら空。swa-project.sh と同じ規則。"""
     if not isinstance(layout, dict) or set(layout) != {"src", "tests"}:
         return ['layout must be {"src": <dir>, "tests": <dir>}']
     problems = []
@@ -102,6 +103,8 @@ def layout_text(text: str) -> str:
     プランナーに渡す場所は、書き写さずに、ランナーが実際に強制するものから取る。
     """
     from_tests = os.path.relpath(LAYOUT["src"], LAYOUT["tests"]).replace(os.sep, "/")
+    if "{CRATE}" in text:
+        text = text.replace("{CRATE}", rust_import_name())
     return (text.replace("{SRC_FROM_TESTS}", from_tests)
             .replace("{SRC}", LAYOUT["src"]).replace("{TESTS}", LAYOUT["tests"]))
 
@@ -118,33 +121,35 @@ LAYOUT = read_layout()
 TESTS = PROJECT / LAYOUT["tests"]
 SRC = PROJECT / LAYOUT["src"]
 STATE = PROJECT / ".runner"
-BRIEF_DIR = LOOP / "brief"
+BRIEF_DIR = SWA / "brief"
 PYTEST = PROJECT / ".venv" / "bin" / "pytest"
 # 同じ考え方の TypeScript 側。ツールチェーンは凍結してプロジェクトの外に置き
 # （provision/35-node.sh）、solver がたどれるが差し替えられないシンボリック
 # リンクで届かせる。
 VITEST = PROJECT / "node_modules" / ".bin" / "vitest"
-SOLVER_RUN = LOOP / "bin" / "solver-run"
-PLANNER_RUN = LOOP / "bin" / "planner-run"
-PLANNER_BRIEF = LOOP / "planner" / "brief"
-PLANNER_OUT = LOOP / "planner" / "out"
-CRITIC_RUN = LOOP / "bin" / "critic-run"
-CRITIC_BRIEF = LOOP / "critic" / "brief"
-CRITIC_OUT = LOOP / "critic" / "out"
+SOLVER_RUN = SWA / "bin" / "solver-run"
+PLANNER_RUN = SWA / "bin" / "planner-run"
+PLANNER_BRIEF = SWA / "planner" / "brief"
+PLANNER_OUT = SWA / "planner" / "out"
+CRITIC_RUN = SWA / "bin" / "critic-run"
+CRITIC_BRIEF = SWA / "critic" / "brief"
+CRITIC_OUT = SWA / "critic" / "out"
 # クリティックが書いてよいファイル名は1つだけ。プランナーが3つなのと同じ理由で、
 # 与えられていない名前は、ランナーが読むのを拒む名前だ。
 FINDINGS_NAME = "FINDINGS.json"
 
 # 人間の経路で、プランナーには書けない。仕様書と、せきで人が書いた意見がここに
-# 届く。どちらも人だけが言ってよいことだ。/srv/loop/planner/out と対になって
+# 届く。どちらも人だけが言ってよいことだ。/srv/swa/planner/out と対になって
 # いて、形は同じ、向きは逆、グループは別。
-HUMAN_IN = LOOP / "human" / "in"
-# 人が書いた仕様書。`loop go` が置き、spec import が docs/spec/ に取り込む。
+HUMAN_IN = SWA / "human" / "in"
+# 人が書いた仕様書。`swa go` が置き、spec import が docs/spec/ に取り込む。
 HUMAN_SPEC = HUMAN_IN / "spec"
 # せきで人が書いた意見。次のプランナーの呼び出しに渡し、受け入れたら消す。
 HUMAN_COMMENT = HUMAN_IN / "COMMENT.md"
-# クリティックの指摘の、人が読む写し。ダッシュボードと `loop findings` が読む。
+# クリティックの指摘の、人が読む写し。ダッシュボードと `swa findings` が読む。
 CRITIQUE_FOR_HUMAN = HUMAN_IN / "CRITIQUE.json"
+# Auto/Manual。人がダッシュボードで選び、`auto set` が書く。走行の途中でも変わる。
+HUMAN_AUTO = HUMAN_IN / "AUTO.json"
 
 # 設計仕様書。編集対象のリポジトリの docs/ に段ごとに置き、コミットする。
 # 0700 runner で、ソルバーは読めない。ソルバーに要る部分はランナーがブリーフに入れる。
@@ -152,6 +157,10 @@ DOCS = PROJECT / "docs"
 DOCS_SPEC = DOCS / "spec"        # 人が書いた仕様書
 DOCS_BASIC = DOCS / "basic"      # 基本設計仕様書。上流の成果物
 DOCS_MODULES = DOCS / "modules"  # 詳細設計仕様書。中段の成果物。src/ と同じ形
+DOCS_CHANGES = DOCS / "changes"  # 変更の詳細設計仕様書。既存のモードの中段の成果物
+# 変更の id の頭。変更の受け入れ条件は ac/changes/<名前>.json に、下流のステップの
+# id は changes/<名前> になる。モジュールの id はこれで始まれない。
+CHANGE_PREFIX = "changes/"
 # 受け入れ条件。モジュールごとの JSON で、ランナーだけが読む。.gitignore で
 # コミットから外す。TEST_WRITE のブリーフにだけ入れる。
 AC = PROJECT / "ac"
@@ -168,6 +177,24 @@ FAILURE = PLAN / "FAILURE.md"
 # ので、コミットしない .runner/ に置く。
 TASKS = STATE / "tasks.json"
 STAGES = ("upstream", "midstream", "downstream", "review")
+# 走行のモード。人が走行の開始で選び、段に刻む。言語と同じく後から変えない。
+#   new       新しいコードを作る。下流の単位はモジュールだけ
+#   existing  既存のコードに手を入れる。下流の単位はモジュールと変更
+MODES = ("new", "existing")
+# いまの走行のモード。段か下流の計画から読んで入れる（use_stage_language、run_step）。
+# モードを刻む前の段は、新規として扱う。モードが無かったころの動きと同じだ。
+RUN = {"mode": "new"}
+# せきを誰が通すか。新規/既存とは別の切り替えで、段には刻まない。
+#   manual  人がせきで承認か差し戻しを押すまで止まる
+#   auto    ランナーの関門が通る限り、せきを自動で通す。最終確認は人に残す
+AUTO_MODES = ("manual", "auto")
+# Auto が人の手を借りずに繰り返してよい回数。
+#   redrafts  クリティックの指摘で詳細設計を書き直させる回数。指摘は何度回しても
+#             出るので、使い切ったら残った指摘を台帳に残して承認する
+#   reopens   下流で止まった同じモジュールを中段に戻す回数。使い切ったら人に渡す
+AUTO_LIMITS = {"redrafts": 2, "reopens": 2}
+# 段のコマンドを誰が流したか。台帳に by として残し、Auto の回数を数え直す目印にする。
+BY = ("human", "auto")
 
 # tests/ はプロジェクトの venv の pytest でだけ走らせる。素の
 # `python3 -m pytest` にすると、solver 自身の ~/.local のパッケージが sys.path に
@@ -178,7 +205,7 @@ PYTEST_ARGS = ["-q", "-p", "no:cacheprovider", "--strict-markers"]
 # 走行の設定。下流の計画（TASKS）はランナーが設計から作るので、人が上限や
 # ソルバーの段を書く場所はこちらにする。root の持ち物で、ランナーは読むだけだ。
 # 無ければ下の既定で走る。
-SETTINGS_FILE = LOOP / "settings.json"
+SETTINGS_FILE = SWA / "settings.json"
 SETTINGS_KEYS = {"timeouts", "limits", "policy", "solver_tiers"}
 
 # RUNNER_SPEC 10 章が未決にしている値。出発点としての固定値で、どれも
@@ -238,7 +265,7 @@ class QuotaExhausted(Exception):
 # 箱が書き込みを拒んだ跡。ソルバーにもプランナーにも直せないので、中段に
 # 戻さずに止める。柵の下のディレクトリが 2755 で作られ、ソルバーの Write がすべて
 # EACCES で落ちたとき、試行をすべてそれで使い切った。
-# 誤りと取り違えないよう、箱のパス（/srv/loop の下）と同じ行に出たものだけを見る。
+# 誤りと取り違えないよう、箱のパス（/srv/swa の下）と同じ行に出たものだけを見る。
 # Node は `EACCES: permission denied, open '<path>'`、Python は
 # `[Errno 13] Permission denied: '<path>'` の形で出す。
 INFRA_ERROR = re.compile(r"\b(?:EACCES|EPERM|EROFS|ENOSPC)\b|\[Errno (?:1|13|28|30)\]"
@@ -250,6 +277,16 @@ class InfraBroken(Exception):
 
     def __init__(self, phase: str, evidence: str):
         super().__init__(f"the sandbox refused the {phase} phase: {evidence}")
+        self.phase = phase
+        self.evidence = evidence
+
+
+class ToolchainBroken(Exception):
+    """箱のツールチェーンが通らない（dotnet restore が落ちる）。Halt ではないので、
+    中段に戻さない。テストはまだ1つも走っておらず、設計にもソルバーにも直せない。"""
+
+    def __init__(self, phase: str, evidence: str):
+        super().__init__(f"the toolchain failed in the {phase} phase: {evidence}")
         self.phase = phase
         self.evidence = evidence
 
@@ -376,20 +413,20 @@ def ledger(event: str, *, echo: str | None = None, **fields) -> None:
 #
 # 台帳は起きたことの記録で、ホストに届くのはコミットのときだけだ。
 # 人が知りたい「いま誰がどのステップの何をしているか」は、そこからは読めない。
-# だから、変わるたびに1つのファイルを丸ごと書き直す。箱の `loop now` がこれを
+# だから、変わるたびに1つのファイルを丸ごと書き直す。箱の `swa now` がこれを
 # 読み、ホストのダッシュボードが SSH で引く。
 #
-# /srv/loop/logs は runner と保守ユーザー（humanw）だけが読める。ステップの goal を
+# /srv/swa/logs は runner と保守ユーザー（humanw）だけが読める。ステップの goal を
 # 載せても、それを読むべきでない役には届かない。
 
-NOW_FILE = LOOP / "logs" / "now.json"
+NOW_FILE = SWA / "logs" / "now.json"
 # 誰が何をしているかの文脈。コマンドとステップは呼び出し元が設定する。
 NOW: dict = {"command": None, "step": None, "attempt": None, "key": None, "since": None}
 
 ROLE_JA = {"planner": "プランナー", "critic": "クリティック",
            "solver": "ソルバー", "runner": "ランナー"}
 
-def describe_now(who: str, phase: str, detail: str = "") -> str:
+def describe_now(who: str, phase: str) -> str:
     """いまの作業を日本語の1文にする。"""
     step = NOW["step"]
     if who == "planner":
@@ -442,7 +479,7 @@ def report_now(who: str | None, phase: str = "", detail: str = "") -> None:
             NOW["key"], NOW["since"] = key, time.strftime("%Y-%m-%dT%H:%M:%S%z")
         activity = {"who": who, "who_ja": ROLE_JA.get(who, who), "phase": phase,
                     "step": NOW["step"], "attempt": NOW["attempt"],
-                    "text_ja": describe_now(who, phase, detail), "since": NOW["since"]}
+                    "text_ja": describe_now(who, phase), "since": NOW["since"]}
     record = {"updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pid": os.getpid(),
               "command": NOW["command"], "stage": read_stage().get("stage"),
               "activity": activity, "steps": steps_now()}
@@ -640,8 +677,13 @@ def assert_touched(phase: str, allowed: list[str]) -> None:
     git が答え、solver は git に届かない（.git は 0700 runner）。
     """
     allowed_set = set(allowed)
+    # Rust のクレートの根の宣言はランナーが書く。区画の中だけが変わったファイルは数えない。
+    rust_write_mods()
+    rust_write_support()
+    rust_refresh_manifest()
     actual = touched_paths() | tests_changed(TESTS_BEFORE)
-    stray = sorted(actual - allowed_set)
+    stray = sorted(p for p in actual - allowed_set
+                   if not (LANGUAGE["name"] == "rust" and rust_runner_owned(p)))
     if stray:
         raise Halt(
             phase,
@@ -696,6 +738,44 @@ RED_KINDS = re.compile(r"^(AssertionError|Failed)\b")
 # の後）でだけ照合する。同じ文字列の中の文（"... a list of ids"）を署名と
 # 取り違えないためだ。
 ANNOTATION = re.compile(r"(?:->|:)\s*([A-Za-z_][\w.]*)\s*([\[<]?)")
+
+# 型を名前の前に書く言語の、裸のコンテナ型。shape_pattern をここから作る。
+CSHARP_SHAPELESS = frozenset({
+    "List", "IList", "IReadOnlyList", "Dictionary", "IDictionary",
+    "IReadOnlyDictionary", "HashSet", "ISet", "IEnumerable", "ICollection",
+    "IReadOnlyCollection", "Queue", "Stack", "Tuple", "ArrayList", "Hashtable",
+    "object", "dynamic",
+})
+CPP_SHAPELESS = frozenset({
+    "vector", "map", "unordered_map", "set", "unordered_set", "multimap",
+    "multiset", "list", "deque", "array", "pair", "tuple", "any", "function",
+})
+
+# Rust のツールチェーンと置き場。説明は下の「Rust」の節。
+RUST_HOME = Path("/opt/swa/rust")
+RUSTUP_HOME = RUST_HOME / "rustup"
+RUST_BIN = RUST_HOME / "cargo" / "bin"
+CARGO = RUST_BIN / "cargo"
+# 箱に入っている版。38-rust.sh が書く。{"stable": "1.97.0", "nightly": "nightly-2026-11-01",
+# "toolchains": [...]}。
+RUST_TOOLCHAINS = RUST_HOME / "toolchains.json"
+# ビルドの成果物と nextest の設定。runner だけが入れる。プロジェクトごとに分ける。
+RUST_BUILD = SWA / "rust"
+# swa-fetch-crates が置く、プロジェクトごとのクレートのソース。root のもので、runner は読むだけ。
+RUST_VENDOR = SWA / "rust-vendor"
+RUST_FETCH = Path("/usr/local/sbin/swa-fetch-crates")
+RUST_EDITION = "2024"
+RUST_STUB_BODY = 'unimplemented!("__stub__")'
+RUST_SHAPELESS = frozenset({
+    "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "BinaryHeap",
+    "LinkedList", "Box", "Rc", "Arc", "Any",
+})
+
+
+def word_shape_pattern(before: str, names: frozenset[str]) -> re.Pattern:
+    """`names` のどれかを語の境目で探す。組は (名前, 直後の開き括弧か空)。"""
+    alternatives = "|".join(sorted(names, key=lambda name: (-len(name), name)))
+    return re.compile(rf"{before}({alternatives})\b\s*(<?)")
 
 
 # --------------------------------------------------------------------------
@@ -823,7 +903,7 @@ The names are `canPlace`, `Board`, `Stone` and `START`; requires and provides
 match on those names.""",
     },
     # テストは net8.0 の NUnit 3 で、36-dotnet.sh が凍結したフィードだけから restore
-    # する。csproj はランナーが /srv/loop/dotnet/build に書く（dotnet_projects）。
+    # する。csproj はランナーが /srv/swa/dotnet/build に書く（dotnet_projects）。
     # 取り込んだ Unity のプロジェクトの根に置くと、IDE が Unity の csproj と一緒に
     # 拾ってしまう。コードの側の対象とC#の版は FRAMEWORKS が決める。
     #
@@ -869,11 +949,7 @@ and before an index, assert that the length is large enough.
             r"|([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*(?:\(|\{|;|=|$|--|<)"),
         # 型の後ろ、名前の前に型を書くので、":" や "->" の後ろを見る ANNOTATION は
         # 使えない。語の境目で、裸のコンテナ型を探す。
-        "shape_pattern": re.compile(
-            r"(?<![\w.])(List|IList|IReadOnlyList|Dictionary|IDictionary|"
-            r"IReadOnlyDictionary|HashSet|ISet|IEnumerable|ICollection|"
-            r"IReadOnlyCollection|Queue|Stack|Tuple|ArrayList|Hashtable|object|dynamic)"
-            r"\b\s*(<?)"),
+        "shape_pattern": word_shape_pattern(r"(?<![\w.])", CSHARP_SHAPELESS),
         # junit の type は常に "failure" で、例外の型を持たない（smoke-dotnet の
         # 実測）。failure_kind が message から読み、アサーションをこの名前にする。
         # スタブは値を返さず、印の付いた例外を投げる（CSHARP_STUB_BODY）。
@@ -885,12 +961,7 @@ and before an index, assert that the length is large enough.
         # C# には「ディレクトリそのもの」を表すファイルが無い。
         "index_name": "",
         "module_separator": "/",
-        "shapeless": frozenset({
-            "List", "IList", "IReadOnlyList", "Dictionary", "IDictionary",
-            "IReadOnlyDictionary", "HashSet", "ISet", "IEnumerable", "ICollection",
-            "IReadOnlyCollection", "Queue", "Stack", "Tuple", "ArrayList", "Hashtable",
-            "object", "dynamic",
-        }),
+        "shapeless": CSHARP_SHAPELESS,
         "shape_bracket": "<",
         "shape_example": "List<Cell>, Dictionary<string, int>, (Board board, int score)",
         "name_boundary": r"[\w]",
@@ -905,7 +976,7 @@ provides match on those names.""",
     # C++ は、箱では標準の C++17 のロジックだけを g++ と GoogleTest で確かめる。
     # DXライブラリや Windows の API は Linux に無い。それを include するファイルは
     # ビルドから外し（cpp_sources）、人が Visual Studio でビルドする。CMakeLists.txt は
-    # ランナーが /srv/loop/cpp/build に書く。プロジェクトの根には置かない。
+    # ランナーが /srv/swa/cpp/build に書く。プロジェクトの根には置かない。
     #
     # 契約の名前は、型（`Board`）、メンバー関数（`Board::score`）、自由関数
     # （`countLines`）の3つの単位を持つ。provides_pattern の3つの組がそれだ。
@@ -949,9 +1020,7 @@ assertions -- write `ASSERT_GE(v.size(), n)`, and index with `.at()`.
             r"|\b([A-Za-z_]\w*)\s*\("),
         # 型の後ろ、名前の前に型を書くので、C# と同じく語の境目で探す。`std::` は
         # あってもなくてもよい。
-        "shape_pattern": re.compile(
-            r"(?<![\w])(?:std::)?(vector|map|unordered_map|set|unordered_set|multimap|"
-            r"multiset|list|deque|array|pair|tuple|any|function)\b\s*(<?)"),
+        "shape_pattern": word_shape_pattern(r"(?<![\w])(?:std::)?", CPP_SHAPELESS),
         # GoogleTest の junit は例外の型を持たない。cpp_failure_kind が message から
         # 読み、アサーションとスタブの例外をこの名前にする。
         "red_kinds": re.compile(r"^(?:AssertionFailure|StubNotImplemented)$"),
@@ -961,10 +1030,7 @@ assertions -- write `ASSERT_GE(v.size(), n)`, and index with `.at()`.
         "min_test_timeout": 600,
         "index_name": "",
         "module_separator": "/",
-        "shapeless": frozenset({
-            "vector", "map", "unordered_map", "set", "unordered_set", "multimap",
-            "multiset", "list", "deque", "array", "pair", "tuple", "any", "function",
-        }),
+        "shapeless": CPP_SHAPELESS,
         "shape_bracket": "<",
         "shape_example": "std::vector<Cell>, std::map<std::string, int>, std::pair<Board, int>",
         "name_boundary": r"[\w]",
@@ -977,6 +1043,82 @@ function:
     {"provides": "int countLines(const Board& board)"}
 The names are `Board`, `Board::score` and `countLines`; requires and provides
 match on those names.""",
+    },
+    # Rust は、ライブラリのクレートを cargo-nextest の結合テストで確かめる。テストは
+    # tests/ の直下のファイル1つが1つのバイナリで、クレートを `use` で使う。
+    # Cargo.toml はクレートの根に置き、人が Windows 側でも同じ cargo でビルドする。
+    #
+    # 契約の名前は、型（`Board`）、メソッド（`Board::score`）、自由関数（`count_lines`）の
+    # 3つの単位を持つ。メソッドは `pub fn Board::score(&self) -> u32` と型を前に書く。
+    "rust": {
+        "name": "rust",
+        "label": "Rust",
+        "default_framework": "none",
+        "test_runner": CARGO,
+        "wiring": None,
+        "environment_files": frozenset({"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"}),
+        "naming_note": """
+A test is a function with `#[test]`, and its name is an identifier in
+snake_case (`score_counts_every_row`). Do not copy the criterion's prose into it.
+""",
+        "stub_shape": "a stub whose functions panic",
+        "stub_note": f"""
+THE STUB, IN RUST. Every function and method this step provides panics with
+`{RUST_STUB_BODY}`, and a test that dies on that panic counts as red. The
+fields of a struct this step provides are declared as they are, so a test can
+build one with a struct literal, but every method on it panics.
+
+A test that indexes past the end of a Vec, or unwraps a None, is not red, it is
+broken: the panic says nothing about the code. So build the values a test needs
+itself, check a length with `assert!(v.len() >= n)` before indexing, and match
+on an Option instead of unwrapping it.
+""",
+        "fixable_crashes": re.compile(r"^(?:IndexOutOfBounds|UnwrapNone|UnwrapErr)$"),
+        "provides_pattern": re.compile(
+            r"\b(?:struct|enum|trait|type|union)\s+([A-Za-z_]\w*)"
+            r"|\bfn\s+([A-Za-z_]\w*::[A-Za-z_]\w*)\s*[<(]"
+            r"|\bfn\s+([A-Za-z_]\w*)\s*[<(]"
+            r"|\b(?:const|static)\s+([A-Za-z_]\w*)\s*:"),
+        "shape_pattern": word_shape_pattern(r"(?<![\w:])(?:std::collections::)?",
+                                            RUST_SHAPELESS),
+        "red_kinds": re.compile(r"^(?:AssertionFailure|StubNotImplemented)$"),
+        "source_suffix": ".rs",
+        "test_suffixes": (".rs",),
+        # テストの前にビルドする。初回はクレートをすべてコンパイルする。
+        "min_test_timeout": 900,
+        "index_name": "mod",
+        "module_separator": "/",
+        "shapeless": RUST_SHAPELESS,
+        "shape_bracket": "<",
+        "shape_example": "Vec<Cell>, HashMap<String, u32>, (Board, u32)",
+        "name_boundary": r"[\w]",
+        "module_suffixes": (".rs",),
+        "layout_note": """Every source file is `.rs` under {SRC}/, e.g. `{SRC}/game/board.rs`. The crate is
+a library, and the runner writes every `mod` declaration: `{SRC}/lib.rs` and
+each folder's `mod.rs` get a `pub mod` line for every `.rs` file under them,
+inside a block marked `swa:mods`. Never write a `mod` line and never edit that
+block. A module's path is its file's path: `{SRC}/game/board.rs` is
+`{CRATE}::game::board`.
+
+Every test file is `.rs` directly in {TESTS}/, with no folders: cargo builds
+each one as its own test binary, and the runner selects a module's tests by
+the file's name. A test uses the crate as a library -- `use
+{CRATE}::game::board::Board;` -- so it reaches only what is `pub`. Write tests
+with `#[test]`, `assert_eq!(expected, actual)`, `assert!` and `matches!`; there
+is no other test framework.
+
+Write every file in UTF-8. Do not use `unsafe`. Crates other than the standard
+library are only the ones the basic design names.
+
+""",
+        "contract_note": """A provides line is the declaration as Rust writes it, without its body. A method
+is written with its type in front of its name:
+    {"provides": "pub struct Board { pub width: u32, pub height: u32 }"}
+    {"provides": "pub fn Board::score(&self) -> u32"}
+    {"provides": "pub fn count_lines(board: &Board) -> usize"}
+    {"provides": "pub enum Stone { Black, White }"}
+The names are `Board`, `Board::score`, `count_lines` and `Stone`; requires and
+provides match on those names.""",
     },
 }
 
@@ -999,13 +1141,34 @@ match on those names.""",
 
 # C# のコードは OutputType の無いライブラリとして組む（dotnet_projects）。入口は
 # どの持ち込む先でもテストで確かめられない。
-CSHARP_LIBRARY_NOTE = """The code is built as a class library named LoopCode, with no OutputType.
+CSHARP_LIBRARY_NOTE = """The code is built as a class library named SwaCode, with no OutputType.
 There is no `Main` here and `Assembly.EntryPoint` is always null. A file of
 top-level statements (the usual `Program.cs`) is left out of the build, so
 nothing in it compiles or runs here. So no criterion can check how the program
 starts -- what `Main` or `Program.cs` does, or what it calls first. The entry
 file may be a module of its own; the person checks it by hand after the run.
 Keep it thin, and put the behaviour it starts in classes the tests can call.
+
+"""
+
+# Unity と Promete の layout_note に共通の、ファイルと名前空間の決まり。
+CSHARP_NAMESPACE_NOTE = """A new file takes the namespace that most `.cs` files already in its
+folder use, counting the namespace of each file's first type. When those
+files declare no namespace, the new file declares none either: it is in the
+global namespace, and code uses it without a `using`. In a folder with no
+`.cs` file yet, or one whose files are split evenly, the namespace follows
+the folder under {SRC}/ (`{SRC}/Logic/Board.cs` -> `namespace Logic`). A
+file that already exists keeps the namespace it has: a declaration read from
+it ends in `-- namespace <name>`, and code that uses it writes
+`using <name>;`.
+
+"""
+
+CSHARP_TEST_NOTE = """Tests use NUnit 3: `using NUnit.Framework;`, a public class with `[Test]`
+methods, and `Assert.AreEqual(expected, actual)` or `Assert.That(actual,
+Is.EqualTo(expected))`. Every test class is inside a namespace, and its name
+is the file's name (`{TESTS}/BoardTests.cs` holds `BoardTests`): the runner
+selects a step's tests by that class name.
 
 """
 
@@ -1042,7 +1205,7 @@ clicked.
     },
     "csharp": {
         # Unity に持ち込むコード。コードは netstandard2.1 で C# 9 まで、テストは
-        # Unity の Test Framework と同じ系統の NUnit 3。loop-unity-refs が参照を
+        # Unity の Test Framework と同じ系統の NUnit 3。swa-unity-refs が参照を
         # 送っていれば、それでコンパイルする（unity_refs）。送っていなくても、
         # Unity に置ける形で書く。
         "unity": {
@@ -1061,18 +1224,8 @@ uses the code through `using <its namespace>;` -- there are no file imports.
 
 One public type per file, and the file is named after the type
 (`Board.cs` holds `Board`). Unity requires this of every MonoBehaviour and it
-costs nothing elsewhere. A new file's namespace follows its folder under {SRC}/
-(`{SRC}/Logic/Board.cs` -> `namespace Logic`). A file that already exists keeps
-the namespace it has: a declaration read from it ends in `-- namespace <name>`,
-and code that uses it writes `using <name>;`.
-
-""" + CSHARP_LIBRARY_NOTE + """Tests use NUnit 3: `using NUnit.Framework;`, a public class with `[Test]`
-methods, and `Assert.AreEqual(expected, actual)` or `Assert.That(actual,
-Is.EqualTo(expected))`. Every test class is inside a namespace, and its name
-is the file's name (`{TESTS}/BoardTests.cs` holds `BoardTests`): the runner
-selects a step's tests by that class name.
-
-C# 9 is the ceiling: no `record struct`, no file-scoped `namespace X;`, no
+costs nothing elsewhere.
+""" + CSHARP_NAMESPACE_NOTE + CSHARP_LIBRARY_NOTE + CSHARP_TEST_NOTE + """C# 9 is the ceiling: no `record struct`, no file-scoped `namespace X;`, no
 `global using`, no `required` members. They do not compile here or in Unity.
 """,
             "facts": lambda: ("Runtime: .NET 8 for the tests; the code is built as netstandard2.1",
@@ -1099,18 +1252,8 @@ the code, so a test uses the code through `using <its namespace>;` -- there are
 no file imports.
 
 One public type per file, and the file is named after the type
-(`Board.cs` holds `Board`). A new file's namespace follows its folder under
-{SRC}/ (`{SRC}/Logic/Board.cs` -> namespace `Logic`). A file that already exists
-keeps the namespace it has: a declaration read from it ends in
-`-- namespace <name>`, and code that uses it writes `using <name>;`.
-
-""" + CSHARP_LIBRARY_NOTE + """Tests use NUnit 3: `using NUnit.Framework;`, a public class with `[Test]`
-methods, and `Assert.AreEqual(expected, actual)` or `Assert.That(actual,
-Is.EqualTo(expected))`. Every test class is inside a namespace, and its name
-is the file's name (`{TESTS}/BoardTests.cs` holds `BoardTests`): the runner
-selects a step's tests by that class name.
-
-Promete here is version 2, and older examples show version 1. A scene takes the
+(`Board.cs` holds `Board`).
+""" + CSHARP_NAMESPACE_NOTE + CSHARP_LIBRARY_NOTE + CSHARP_TEST_NOTE + """Promete here is version 2, and older examples show version 1. A scene takes the
 plugins it uses through its constructor (`public class MainScene(Keyboard
 keyboard) : Scene`) and reads the screen through `View` and the clock through
 `Time`. A scene reaches the app through `App`. The window is
@@ -1157,9 +1300,8 @@ person later builds it with Visual Studio (MSVC), so: no compiler extensions,
 no `<bits/stdc++.h>`, no variable-length arrays, no `#include <windows.h>` or
 DxLib.h in anything a test reaches. Write new code in the global namespace.
 
-Write every file in ASCII only, comments and string literals included. MSVC
-reads a source file without a byte order mark in the system code page, and a
-UTF-8 Japanese comment there breaks the build on the person's machine.
+Write every file in UTF-8 without a byte order mark. Keep string literals ASCII
+only: what the program shows on screen is the person's to write.
 
 Tests use GoogleTest: `#include <gtest/gtest.h>`, `TEST(Suite, Name)`,
 `EXPECT_EQ(expected, actual)`, `EXPECT_TRUE`, `EXPECT_THROW(call, type)`. A test
@@ -1169,6 +1311,58 @@ suite, named after the file (`{TESTS}/BoardTest.cpp` holds `TEST(BoardTest,
 """,
             "facts": lambda: ("Standard: C++17, built with CMake; tests: GoogleTest",
                               *cpp_facts()),
+        },
+    },
+    "rust": {
+        # 普通のライブラリのクレート。stable のツールチェーンで、ホストでテストする。
+        "none": {
+            "rust_channel": "stable",
+            "facts": lambda: rust_facts(),
+        },
+        # QEMU の上で起動する x86_64 のカーネル。nightly で、ロジックはホストで、
+        # 起動してからのことは QEMU でテストする（rust_qemu_run）。新規のモードだけ。
+        "kernel": {
+            "rust_channel": "nightly",
+            "rust_components": ("rust-src", "llvm-tools"),
+            "rust_targets": ("x86_64-unknown-none",),
+            "layout_note": """THIS CRATE IS A KERNEL for x86_64, booted by the `bootloader` crate (0.11) in
+QEMU. The library is `#![cfg_attr(not(test), no_std)]`: the runner puts that
+line at the top of {SRC}/lib.rs, so nothing in the library may use `std`.
+`alloc` is there only if the kernel sets up a heap. The crates `bootloader_api`
+0.11, `x86_64` 0.15 and `uart_16550` 0.3 are always in Cargo.toml.
+
+The tests come in two kinds, and the acceptance criterion's `kind` picks one:
+
+- `unit`: `{TESTS}/<name>.rs`, an ordinary test file that runs on the host
+  with `#[test]`. Put every piece of logic that does not touch the hardware
+  -- page-table arithmetic, a frame allocator over a memory map the test
+  builds, a parser -- where these can call it.
+- `integration`: `{TESTS}/<name>_qemu.rs`, a kernel of its own that QEMU boots,
+  once per test. It is exactly this shape:
+
+      #![no_std]
+      #![no_main]
+      mod swa_qemu;
+      use {CRATE}::memory::FrameAllocator;
+      bootloader_api::entry_point!(main);
+      fn main(boot: &'static mut bootloader_api::BootInfo) -> ! {
+          swa_qemu::run(&[("allocates_a_frame", allocates_a_frame)])
+      }
+      #[panic_handler]
+      fn panic(info: &core::panic::PanicInfo) -> ! { swa_qemu::panic(info) }
+      fn allocates_a_frame() { assert_eq!(1, 1); }
+
+  `swa_qemu` is a module the runner writes in {TESTS}/swa_qemu/; never write or
+  change it. Each test is a `fn()` listed in `run` with its name, and it fails
+  by panicking (assert!, assert_eq!). A test cannot reach the BootInfo; a test
+  that needs the memory map gets it from a function the kernel's entry calls.
+
+The boot entry the person runs is {SRC}/main.rs, a module of its own if the run
+needs it: `bootloader_api::entry_point!` and a `#[panic_handler]`. No test boots
+it. The person boots it in QEMU after the run.
+
+""",
+            "facts": lambda: rust_facts(),
         },
     },
 }
@@ -1241,6 +1435,8 @@ def failure_kind(failure: ET.Element) -> str:
         return csharp_failure_kind(failure)
     if LANGUAGE["name"] == "cpp":
         return cpp_failure_kind(failure)
+    if LANGUAGE["name"] == "rust":
+        return rust_failure_kind(failure)
     declared = (failure.get("type") or "").strip()
     if declared:
         return declared
@@ -1286,9 +1482,11 @@ def csharp_failure_kind(failure: ET.Element) -> str:
 
 
 # 持ち込む先のライブラリの参照。Promete は 36-dotnet.sh が、DXライブラリは
-# `loop refs dxlib` が root で置き、誰でも読めて誰も書けない。MEMBERS.txt を1行1件で
-# 持ち、型のあるライブラリは TYPES.txt も持つ（provision/loop_refs.py）。
-REFS = LOOP / "refs"
+# `swa refs dxlib` が root で置き、誰でも読めて誰も書けない。MEMBERS.txt を1行1件で
+# 持ち、型のあるライブラリは TYPES.txt も持つ（provision/swa_refs.py）。ライブラリが
+# Agent Skill を配っていれば、その中身を skill/ に持つ。ソルバーは --safe-mode で
+# スキルを読み込めないので、ファイルとして読ませる。
+REFS = SWA / "refs"
 
 
 def library_refs() -> Path | None:
@@ -1345,6 +1543,15 @@ def library_refs_section() -> str:
         return ""
     files = ", ".join(sorted(p.name for p in path.iterdir() if p.is_file()
                              and not p.name.startswith(".")))
+    skill = path / "skill"
+    guide = f"""
+A guide to the library, copied from its official documentation, is in
+{skill}. Read `SKILL.md` there first: its page index names the page under
+`references/` for each topic. Before you write code that uses a part of the
+library, read its page and follow how the page uses it. Where the guide and
+`MEMBERS.txt` disagree, `MEMBERS.txt` is the version this code is built
+against.
+""" if (skill / "SKILL.md").is_file() else ""
     return f"""
 # The library reference
 The documented functions, members and constants of the library this code is
@@ -1353,16 +1560,16 @@ with a short summary, and `TYPES.txt`, where there is one, lists the types.
 Before you use a library function or member, Grep `MEMBERS.txt` for its name
 or its type and use what is listed. One that is not listed may still exist;
 then look in the other file there, or in how the project uses it.
-"""
+{guide}"""
 
 
-DOTNET_TOOLS = LOOP / "dotnet"
+DOTNET_TOOLS = SWA / "dotnet"
 DOTNET_BUILD = DOTNET_TOOLS / "build"
-UNITY_REFS = LOOP / "unity-refs"
+UNITY_REFS = SWA / "unity-refs"
 # dotnet の出力を英語に固定する。ビルドエラーは行の形で読むからだ。HOME に頼らず、
 # NuGet のキャッシュと CLI の状態は runner だけが入れる build の下に置く。
 # ノードとコンパイラのサーバを残さない。走行の後に runner のプロセスが残ると、
-# loop-project.sh の busy() が切り替えを拒む。
+# swa-project.sh の busy() が切り替えを拒む。
 DOTNET_ENV = {
     "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
     "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_CLI_UI_LANGUAGE": "en",
@@ -1374,8 +1581,74 @@ DOTNET_ENV = {
 
 def unity_refs() -> bool:
     """Unity の参照アセンブリでコンパイルするか。Unity に持ち込む計画で、
-    loop-unity-refs が参照を送ったときだけそうする。"""
+    swa-unity-refs が参照を送ったときだけそうする。"""
     return bool(LANGUAGE.get("unity_refs")) and (UNITY_REFS / "refs").is_dir()
+
+
+def unity_problem() -> str | None:
+    """取り込んだ Unity のプロジェクトを、このままでは走らせられない理由。無ければ None。
+
+    柵が Assets/ の外にあると、既存のコードは柵の外に出て、変更が触れない。参照が
+    無いと、既存のコードは UnityEngine の型を引けずにビルドが落ち、プランナーは
+    UI の無い箱だと伝えられる。どれも設計の誤りに見えるので、書かせる前に止める。
+    """
+    if not (PROJECT / "ProjectSettings" / "ProjectVersion.txt").is_file():
+        return None
+    outside = [f"{key}={LAYOUT[key]}" for key in ("src", "tests")
+               if not LAYOUT[key].startswith("Assets/")]
+    if outside:
+        return (f"refusing: this is a Unity project, and the write fence is outside Assets/ "
+                f"({', '.join(outside)}); move it with `swa project layout <project> "
+                f"--src Assets/<code> --tests Assets/<tests>`")
+    if LANGUAGE.get("unity_refs") and not unity_refs():
+        return (f"refusing: this is a Unity project, and {UNITY_REFS}/refs is missing; send "
+                f"the reference assemblies with swa-unity-refs from the host first")
+    if LANGUAGE.get("unity_refs"):
+        changed = unity_stale()
+        if changed is None:
+            return ("refusing: this is a Unity project, and the reference assemblies carry no "
+                    "fingerprint; send them again with swa-unity-refs from the host")
+        if changed:
+            return (f"refusing: this is a Unity project, and the reference assemblies are stale "
+                    f"({', '.join(changed)} changed); send them again with swa-unity-refs "
+                    f"from the host")
+    return None
+
+
+# 参照を作った元のファイル。パッケージか Unity の版が変われば、参照も変わる。
+# asmdef は入れない。柵の中の asmdef は SWA の変更で動く。
+UNITY_FINGERPRINTED = ("ProjectSettings/ProjectVersion.txt", "Packages/manifest.json",
+                       "Packages/packages-lock.json")
+
+
+def unity_fingerprint(root: Path) -> dict[str, str]:
+    """`root` の UNITY_FINGERPRINTED のハッシュ。無いファイルは入れない。
+
+    swa-unity-refs.ps1 と同じ計算だ。改行は LF にそろえてから取る。git は
+    ホストと箱で改行を違えてチェックアウトしうる。
+    """
+    out = {}
+    for rel in UNITY_FINGERPRINTED:
+        path = root / rel
+        if path.is_file():
+            out[rel] = hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    return out
+
+
+def unity_stale(project: Path | None = None, refs: Path | None = None) -> list[str] | None:
+    """参照を作った後に、作業ツリーで変わったファイル。指紋が無ければ None。
+
+    指紋は swa-unity-refs が fingerprint.txt に `<パス>\\t<ハッシュ>` で書く。箱に無い
+    ファイル（リポジトリに入れていない packages-lock.json など）は比べようがないので飛ばす。
+    既定は今のプロジェクトの作業ツリーと参照。swa_dash.py は root で読むので渡す。
+    """
+    path = (refs or UNITY_REFS) / "fingerprint.txt"
+    if not path.is_file():
+        return None
+    sent = dict(line.split("\t", 1) for line in path.read_text(encoding="utf-8").splitlines()
+                if "\t" in line)
+    now = unity_fingerprint(project or PROJECT)
+    return [rel for rel, digest in sent.items() if rel in now and now[rel] != digest.strip()]
 
 
 def dotnet_global_json() -> str:
@@ -1462,7 +1735,7 @@ def dotnet_projects() -> dict[Path, str]:
     code = f"""<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>{LANGUAGE["dotnet_target"]}</TargetFramework>
-    <AssemblyName>LoopCode</AssemblyName>
+    <AssemblyName>SwaCode</AssemblyName>
 {common}
   </PropertyGroup>
   <ItemGroup>
@@ -1475,7 +1748,7 @@ def dotnet_projects() -> dict[Path, str]:
     tests = f"""<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>{LANGUAGE["dotnet_test_target"]}</TargetFramework>
-    <AssemblyName>LoopTests</AssemblyName>
+    <AssemblyName>SwaTests</AssemblyName>
     <IsPackable>false</IsPackable>
 {common}
   </PropertyGroup>
@@ -1502,19 +1775,29 @@ def prepare_dotnet() -> str | None:
     restore はフィードだけから行う（nuget.config がほかのソースを消す）。csproj が
     変わるのは、柵の場所か持ち込む先か Unity の参照かフィードの版が変わったときだけだ。
     dotnet は build で呼ぶ。そこの global.json が SDK を決める（dotnet_global_json）。
+
+    失敗した restore も project.assets.json を書く。そのファイルの有無では、前の
+    restore が通ったかを決められない。通ったときだけ、csproj とフィードの中身を
+    印（build/restored）に残し、印と合わなければ restore し直す。
     """
     try:
         projects = dotnet_projects()
+        feed = (DOTNET_TOOLS / "feed" / ".versions").read_text(encoding="utf-8")
     except (OSError, KeyError, ValueError) as e:
         return f"cannot write the C# projects: {e}"
-    changed = False
     for path, text in projects.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() or path.read_text(encoding="utf-8") != text:
             path.write_text(text, encoding="utf-8")
-            changed = True
     tests = DOTNET_BUILD / "tests" / "Tests.csproj"
-    if changed or not (tests.parent / "obj" / "project.assets.json").exists():
+    stamp = DOTNET_BUILD / "restored"
+    key = text_digest("\0".join(projects.values()) + "\0" + feed)
+    try:
+        done = stamp.read_text(encoding="utf-8") == key
+    except OSError:
+        done = False
+    if not done or not (tests.parent / "obj" / "project.assets.json").exists():
+        stamp.unlink(missing_ok=True)
         try:
             proc = run([str(LANGUAGE["test_runner"]), "restore", str(tests),
                         "--configfile", str(DOTNET_TOOLS / "nuget.config")],
@@ -1523,6 +1806,7 @@ def prepare_dotnet() -> str | None:
             return f"dotnet restore did not finish within {TIMEOUTS['test']}s"
         if proc.returncode != 0:
             return (proc.stdout + proc.stderr)[-3000:]
+        stamp.write_text(key, encoding="utf-8")
     return None
 
 
@@ -1542,10 +1826,22 @@ def dotnet_build_failure(output: str) -> TestRun | None:
     errors = DOTNET_ERROR.findall(output)
     if not errors:
         return None
+    kinds, lines, files = build_errors(
+        [(path, f": error {code}: {text}") for path, code, text in errors])
+    return TestRun(0, 0, len(kinds), 0, kinds, [], chr(10).join(lines),
+                   failed_files=files)
+
+
+def build_errors(errors: list[tuple[str, str]]) -> tuple[list[str], list[str], list[str]]:
+    """エラーの (パス, パスの後ろの文) を、種類、出す行、ファイルにする。重なりは落とす。
+
+    テストファイルのエラーは「コンパイルできなかった」、コードの側のエラーは
+    「ビルドできなかった」にする。
+    """
     kinds: list[str] = []
     lines: list[str] = []
     files: list[str] = []
-    for path, code, text in errors:
+    for path, rest in errors:
         try:
             rel = Path(path).relative_to(PROJECT).as_posix()
         except ValueError:
@@ -1555,11 +1851,10 @@ def dotnet_build_failure(output: str) -> TestRun | None:
         if kind not in kinds:
             kinds.append(kind)
             files.append(rel)
-        line = f"{rel}: error {code}: {text}"
+        line = rel + rest
         if line not in lines:
             lines.append(line)
-    return TestRun(0, 0, len(kinds), 0, kinds, [], chr(10).join(lines),
-                   failed_files=files)
+    return kinds, lines, files
 
 
 def csharp_test_classes(files_test: list[str]) -> list[str]:
@@ -1571,9 +1866,20 @@ def test_owner(name: str) -> str:
     """junit の classname を、ステップのテストファイルと突き合わせる形にする。
 
     NUnit の classname は "名前空間.クラス" で、クラスはファイル名と同じだ。
+    ビルドの失敗はテストファイルのパスで来るので、ファイル名の stem にする。
     ほかの言語は classname をそのまま使う。
     """
-    return name.rsplit(".", 1)[-1] if LANGUAGE["name"] == "csharp" else name
+    if LANGUAGE["name"] == "rust":
+        # nextest の classname は "<クレート>::<テストのバイナリ>"。バイナリは tests/ の
+        # ファイルの名前だ。ビルドの失敗はファイルのパスで来る。
+        if "/" in name or name.endswith(".rs"):
+            return Path(name).stem
+        return name.rsplit("::", 1)[-1]
+    if LANGUAGE["name"] != "csharp":
+        return name
+    if "/" in name or name.endswith(".cs"):
+        return Path(name).stem
+    return name.rsplit(".", 1)[-1]
 
 
 # --------------------------------------------------------------------------
@@ -1585,7 +1891,7 @@ def test_owner(name: str) -> str:
 # ビルドは CMake で、CMakeLists.txt はランナーが柵の場所と外したファイルから書く。
 # 置き場は C# の csproj と同じ理由でプロジェクトの外にする。
 
-CPP_BUILD = LOOP / "cpp" / "build"
+CPP_BUILD = SWA / "cpp" / "build"
 CMAKE = Path("/usr/bin/cmake")
 # コンパイラの出力を英語の ASCII に固定する。UTF-8 のロケールでは、g++ はエラーの
 # 名前を ‘ ’ で囲み、行の形で読めなくなる。
@@ -1695,20 +2001,20 @@ def cpp_cmake_lists() -> str:
 
     include = f'"{SRC.as_posix()}" "{PROJECT.as_posix()}"'
     if code:
-        library = (f"add_library(loop_code STATIC{files(code)})\n"
-                   f"target_include_directories(loop_code PUBLIC {include})")
+        library = (f"add_library(swa_code STATIC{files(code)})\n"
+                   f"target_include_directories(swa_code PUBLIC {include})")
     else:
-        library = ("add_library(loop_code INTERFACE)\n"
-                   f"target_include_directories(loop_code INTERFACE {include})")
+        library = ("add_library(swa_code INTERFACE)\n"
+                   f"target_include_directories(swa_code INTERFACE {include})")
     return f"""cmake_minimum_required(VERSION 3.16)
-project(LoopCpp CXX)
+project(SwaCpp CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(GTest REQUIRED)
 {library}
-add_executable(loop_tests{files(cpp_test_sources())})
-target_link_libraries(loop_tests PRIVATE loop_code GTest::gtest_main)
+add_executable(swa_tests{files(cpp_test_sources())})
+target_link_libraries(swa_tests PRIVATE swa_code GTest::gtest_main)
 """
 
 
@@ -1720,25 +2026,10 @@ CPP_UNDEFINED = re.compile(r"undefined reference to [`'](.+?)'\s*$", re.M)
 def cpp_build_failure(output: str) -> TestRun | None:
     """ビルドが通らなかった出力を読む。エラーの行が無ければ None。
 
-    dotnet_build_failure と同じく、テストファイルのエラーは「コンパイルできなかった」、
-    コードの側とリンクのエラーは「ビルドできなかった」にする。
+    分け方は build_errors。リンクのエラーは「ビルドできなかった」にする。
     """
-    kinds: list[str] = []
-    lines: list[str] = []
-    files: list[str] = []
-    for path, number, text in CPP_ERROR.findall(output):
-        try:
-            rel = Path(path).relative_to(PROJECT).as_posix()
-        except ValueError:
-            rel = path
-        kind = (f"<did not compile: {rel}>" if in_layout(rel, "tests")
-                else f"<build failed: {rel}>")
-        if kind not in kinds:
-            kinds.append(kind)
-            files.append(rel)
-        line = f"{rel}:{number}: error: {text}"
-        if line not in lines:
-            lines.append(line)
+    kinds, lines, files = build_errors(
+        [(path, f":{number}: error: {text}") for path, number, text in CPP_ERROR.findall(output)])
     undefined = list(dict.fromkeys(CPP_UNDEFINED.findall(output)))
     if undefined:
         kinds.append("<build failed: undefined reference>")
@@ -1749,8 +2040,12 @@ def cpp_build_failure(output: str) -> TestRun | None:
                    failed_files=files)
 
 
-def cpp_build(seconds: int) -> TestRun | None:
-    """CMakeLists.txt を書き、ビルドする。通れば None、通らなければその判定。"""
+def cpp_build(seconds: int, phase: str) -> TestRun | None:
+    """CMakeLists.txt を書き、ビルドする。通れば None、通らなければその判定。
+
+    CMake の設定が通らないのは、GTest が無いなど箱のツールチェーンの問題だ。
+    設計にもソルバーにも直せないので、prepare_dotnet と同じく ToolchainBroken で止める。
+    """
     try:
         text = cpp_cmake_lists()
         CPP_BUILD.mkdir(parents=True, exist_ok=True)
@@ -1774,6 +2069,10 @@ def cpp_build(seconds: int) -> TestRun | None:
                            [], "")
         if proc.returncode != 0:
             output = proc.stdout + proc.stderr
+            if "-S" in argv:
+                ledger("TOOLCHAIN_FAILURE", step=NOW.get("step") or "-", phase=phase,
+                       evidence=output[-400:])
+                raise ToolchainBroken(phase, output[-2000:])
             return cpp_build_failure(output) or TestRun(
                 0, 0, 1, 0, ["<build failed>"], [], output[-3000:])
     return None
@@ -1811,6 +2110,895 @@ def cpp_failure_kind(failure: ET.Element) -> str:
     return "AssertionFailure" if message.strip() else "<no type>"
 
 
+
+# --------------------------------------------------------------------------
+# Rust
+# --------------------------------------------------------------------------
+#
+# ツールチェーンは 38-rust.sh が /opt/swa/rust に入れて凍結する。stable と、日付で
+# 固定した nightly の両方があり、どちらを使うかはリポジトリの rust-toolchain.toml が
+# 決める（新規のモードではランナーが書く）。テストは cargo-nextest で走らせ、junit を
+# 作業ツリーの外に書かせる。
+#
+# クレートは基本設計の承認の後に1回だけ取りに行く（crates fetch）。root の
+# swa-fetch-crates が cargo vendor で RUST_VENDOR に置き、後のビルドとテストはそこだけを
+# 見て、外に出ない。
+#
+# クレートの根の `pub mod` の行は、ランナーが柵の中のファイルから書く（rust_write_mods）。
+# 中身が1つに決まる行で、設計の判断が入らない。だから設計の単位は1ファイルのまま保つ。
+# 基本設計の、使うクレートの節。中の ```toml crates のブロックが [dependencies] の表になる。
+CRATES_HEADING = "## 使うクレート"
+CRATES_BLOCK = re.compile(r"```toml\s+crates\s*\n(.*?)```", re.S)
+CRATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+CRATE_VERSION = re.compile(r"[=^~<>]*\s*\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?"
+                           r"(?:\s*,\s*[=^~<>]*\s*\d+(?:\.\d+){0,2})?")
+# 依存の表で許すキー。path と git は vendor の外を指すので許さない。
+CRATE_KEYS = {"version", "features", "default-features", "optional", "package"}
+RUST_MODS_BEGIN = ("// swa:mods begin -- the runner writes this block from the files "
+                   "under the fence; do not edit")
+RUST_MODS_END = "// swa:mods end"
+RUST_MODS_BLOCK = re.compile(re.escape(RUST_MODS_BEGIN) + r".*?" + re.escape(RUST_MODS_END)
+                             + r"\n?", re.S)
+RUST_MOD_LINE = re.compile(r"^[ \t]*(?:#\[[^\]\n]*\][ \t]*)*(?:pub(?:\([^)\n]*\))?[ \t]+)?"
+                           r"mod[ \t]+(r#)?([A-Za-z_]\w*)[ \t]*;", re.M)
+# クレートの根と、ディレクトリそのものを表すファイル。モジュールの子にはならない。
+RUST_ROOT_NAMES = ("lib.rs", "main.rs", "mod.rs")
+# rustc のエラーの行と、その場所の行。
+RUST_ERROR = re.compile(r"^error(?:\[E\d+\])?: (.+)\n(?:[ \t]*\n)*[ \t]*--> ([^:\n]+):(\d+):\d+",
+                        re.M)
+RUST_PANIC = re.compile(r"panicked at ([^:\n]+):\d+:\d+:\n(.*)", re.S)
+# スタブの panic と、テストの書き手の誤りで起きる panic。
+RUST_RUNTIME_PANICS = (
+    (re.compile(r"^not implemented: __stub__\s*$"), "StubNotImplemented"),
+    (re.compile(r"^index out of bounds"), "IndexOutOfBounds"),
+    (re.compile(r"^called `Option::unwrap\(\)` on a `None` value"), "UnwrapNone"),
+    (re.compile(r"^called `Result::unwrap\(\)` on an `Err` value"), "UnwrapErr"),
+    (re.compile(r"^attempt to .* with overflow"), "Overflow"),
+    (re.compile(r"^attempt to divide by zero|^attempt to calculate the remainder"),
+     "DivideByZero"),
+    (re.compile(r"^not implemented|^not yet implemented"), "NotImplemented"),
+)
+
+
+def rust_crate_dir() -> Path:
+    """Cargo.toml を置くディレクトリ。柵のコードの場所の親。"""
+    parent = Path(LAYOUT["src"]).parent
+    return PROJECT if str(parent) in ("", ".") else PROJECT / parent
+
+
+def rust_problem() -> str | None:
+    """Rust の走行を始められない理由。Rust でなければ None。
+
+    cargo は結合テストを、Cargo.toml の隣の tests/ からしか拾わない。
+    """
+    if LANGUAGE["name"] != "rust":
+        return None
+    crate = rust_crate_dir()
+    want = (crate / "tests").relative_to(PROJECT).as_posix()
+    if LAYOUT["tests"] != want or Path(LAYOUT["src"]).name != "src":
+        return (f"refusing: a Rust crate keeps its code in <crate>/src and its tests in "
+                f"<crate>/tests; the fences are {LAYOUT['src']} and {LAYOUT['tests']}, so "
+                f"the tests fence has to be {want}")
+    if existing_mode() and rust_kernel():
+        return ("refusing: the kernel framework is for the new mode only; an existing kernel "
+                "is not supported yet")
+    if existing_mode():
+        manifest = crate / "Cargo.toml"
+        if not manifest.is_file():
+            return f"refusing: there is no {manifest.relative_to(PROJECT)} for the crate"
+        try:
+            value = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            return f"refusing: {manifest.relative_to(PROJECT)} is not readable TOML: {error}"
+        if "package" not in value:
+            return ("refusing: the Cargo.toml has no [package]; a workspace of several "
+                    "crates is not supported yet")
+        missing = rust_missing_toolchain(crate)
+        if missing:
+            return (f"refusing: the repository asks for the Rust toolchain {missing}, and the "
+                    f"box does not have it; add it from the dashboard's Rust tab "
+                    f"(38-rust.sh toolchain {missing})")
+    return None
+
+
+def rust_missing_toolchain(crate: Path) -> str | None:
+    """リポジトリの rust-toolchain.toml が求める版のうち、箱に無いもの。無ければ None。
+
+    `rust-toolchain`（拡張子の無い古い形）は1行の版として読む。
+    """
+    channel = None
+    for name in ("rust-toolchain.toml", "rust-toolchain"):
+        path = crate / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            channel = tomllib.loads(text).get("toolchain", {}).get("channel")
+        except tomllib.TOMLDecodeError:
+            channel = text.strip() or None
+        break
+    if not isinstance(channel, str) or not channel:
+        return None
+    have = set(rust_toolchains().get("toolchains") or [])
+    return None if channel in have or not have else channel
+
+
+def rust_toolchains() -> dict:
+    try:
+        value = json.loads(RUST_TOOLCHAINS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def rust_channel() -> str | None:
+    """新規のモードで rust-toolchain.toml に書く版。持ち込む先が nightly を求めれば nightly。"""
+    return rust_toolchains().get(LANGUAGE.get("rust_channel", "stable"))
+
+
+def rust_crate_name() -> str:
+    """新規のモードのクレートの名前。プロジェクトの名前から作る。"""
+    try:
+        name = (SWA / "projects" / "CURRENT").read_text(encoding="utf-8").strip()
+    except OSError:
+        name = ""
+    name = re.sub(r"[^a-z0-9_]", "_", name.lower()) or "swa_crate"
+    return name if name[0].isalpha() else "swa_" + name
+
+
+def rust_import_name() -> str:
+    """テストが `use` で書くクレートの名前。Cargo.toml の [package] の名前の - を _ に。"""
+    try:
+        value = tomllib.loads((rust_crate_dir() / "Cargo.toml").read_text(encoding="utf-8"))
+        name = value.get("package", {}).get("name")
+    except (OSError, tomllib.TOMLDecodeError):
+        name = None
+    return (name or rust_crate_name()).replace("-", "_")
+
+
+def rust_design_crates(docs: dict[str, str]) -> tuple[dict[str, object], list[str]]:
+    """基本設計の使うクレートの節から、[dependencies] の表と問題。節が無ければ空。"""
+    found = [(name, section(text, CRATES_HEADING)) for name, text in sorted(docs.items())]
+    found = [(name, body) for name, body in found if body is not None]
+    if not found:
+        return {}, []
+    if len(found) > 1:
+        return {}, [f"the basic design needs at most one `{CRATES_HEADING}` section"]
+    name, body = found[0]
+    blocks = CRATES_BLOCK.findall(body)
+    if len(blocks) != 1:
+        return {}, [f"basic/{name}.md: `{CRATES_HEADING}` needs exactly one ```toml crates "
+                    f"block, one line per crate: serde = {{ version = \"1\", features = "
+                    f"[\"derive\"] }}"]
+    try:
+        table = tomllib.loads(blocks[0])
+    except tomllib.TOMLDecodeError as error:
+        return {}, [f"basic/{name}.md: the crates block is not TOML: {error}"]
+    problems = []
+    for crate, spec in table.items():
+        where = f"basic/{name}.md: crate {crate!r}"
+        if not CRATE_NAME.fullmatch(crate):
+            problems.append(f"{where}: not a crate name")
+            continue
+        version = spec if isinstance(spec, str) else spec.get("version") \
+            if isinstance(spec, dict) else None
+        if isinstance(spec, dict):
+            unknown = sorted(set(spec) - CRATE_KEYS)
+            if unknown:
+                problems.append(f"{where}: may use only {sorted(CRATE_KEYS)}, not {unknown} "
+                                f"(a path or git source is outside what the box can fetch)")
+            features = spec.get("features", [])
+            if not (isinstance(features, list) and all(isinstance(f, str) for f in features)):
+                problems.append(f"{where}: features must be a list of strings")
+        if not isinstance(version, str) or not CRATE_VERSION.fullmatch(version.strip()):
+            problems.append(f"{where}: needs a version such as \"1.0\" or \"=0.4.3\"")
+    return (table if not problems else {}), problems
+
+
+def toml_value(value: object) -> str:
+    """依存の表の値を TOML の1行にする。文字列、真偽、文字列の配列、それらの表だけ。"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + " }"
+    raise ValueError(f"not a dependency value: {value!r}")
+
+
+def rust_manifest(crates: dict[str, object]) -> str:
+    """新規のモードの Cargo.toml。kernel なら、カーネルのクレート、QEMU のテストの
+    [[test]]、panic = "abort" を足す。"""
+    kernel = rust_kernel()
+    crates = {**KERNEL_CRATES, **crates} if kernel else crates
+    deps = "".join(f"{name} = {toml_value(spec)}\n" for name, spec in sorted(crates.items()))
+    tests = "".join(f'\n[[test]]\nname = "{Path(f).stem}"\npath = "{(PROJECT / f).relative_to(rust_crate_dir()).as_posix()}"\nharness = false\n'
+                    for f in rust_qemu_files()) if kernel else ""
+    profiles = ('\n[profile.dev]\npanic = "abort"\n\n[profile.release]\npanic = "abort"\n'
+                if kernel else "")
+    return f"""# The runner writes this file from the basic design. Do not edit it by hand.
+[package]
+name = "{rust_crate_name()}"
+version = "0.1.0"
+edition = "{RUST_EDITION}"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+{deps}{tests}{profiles}"""
+
+
+def rust_add_dependencies(text: str, crates: dict[str, object]) -> str:
+    """既存の Cargo.toml に、まだ無いクレートだけを [dependencies] に書き足す。"""
+    current = tomllib.loads(text)
+    have = set(current.get("dependencies", {})) | set(current.get("dev-dependencies", {}))
+    lines = [f"{name} = {toml_value(spec)}" for name, spec in sorted(crates.items())
+             if name not in have]
+    if not lines:
+        return text
+    rows = text.splitlines()
+    start = next((i for i, row in enumerate(rows) if row.strip() == "[dependencies]"), None)
+    if start is None:
+        return text.rstrip("\n") + "\n\n[dependencies]\n" + "\n".join(lines) + "\n"
+    end = next((i for i in range(start + 1, len(rows)) if rows[i].lstrip().startswith("[")),
+               len(rows))
+    while end > start + 1 and not rows[end - 1].strip():
+        end -= 1
+    return "\n".join(rows[:end] + lines + rows[end:]) + "\n"
+
+
+def rust_write_manifest() -> list[Path]:
+    """基本設計のクレートを Cargo.toml に書き、新規のモードなら rust-toolchain.toml も書く。
+    書いたファイルを返す。"""
+    crates, problems = rust_design_crates(read_texts(DOCS_BASIC, ".md"))
+    if problems:
+        raise Halt("CRATES", "the basic design names crates the box cannot fetch",
+                   "\n".join(problems))
+    crate = rust_crate_dir()
+    crate.mkdir(parents=True, exist_ok=True)
+    manifest = crate / "Cargo.toml"
+    written = [manifest]
+    if existing_mode():
+        text = manifest.read_text(encoding="utf-8")
+        manifest.write_text(rust_add_dependencies(text, crates), encoding="utf-8")
+    else:
+        manifest.write_text(rust_manifest(crates), encoding="utf-8")
+        channel = rust_channel()
+        if not channel:
+            raise ToolchainBroken("CRATES", f"{RUST_TOOLCHAINS} names no "
+                                            f"{LANGUAGE.get('rust_channel', 'stable')} toolchain")
+        components = LANGUAGE.get("rust_components", ())
+        targets = LANGUAGE.get("rust_targets", ())
+        extra = "".join([f"components = {toml_value(list(components))}\n" if components else "",
+                         f"targets = {toml_value(list(targets))}\n" if targets else ""])
+        toolchain = crate / "rust-toolchain.toml"
+        toolchain.write_text(f"[toolchain]\nchannel = \"{channel}\"\n{extra}", encoding="utf-8")
+        written.append(toolchain)
+    for path in written:
+        path.chmod(0o644)
+    return written
+
+
+def cmd_crates_fetch() -> int:
+    """基本設計のクレートを Cargo.toml に書き、root に取りに行かせ、Cargo.lock をコミットする。
+
+    Rust でなければ何もしない。走行は承認の後に必ずこれを呼ぶ。
+    """
+    stage = read_stage()
+    use_stage_language(stage)
+    if LANGUAGE["name"] != "rust":
+        print("not a Rust run; there are no crates to fetch")
+        return 0
+    refused = rust_problem()
+    if refused:
+        return refuse(refused)
+    written = rust_write_manifest()
+    crates, _ = rust_design_crates(read_texts(DOCS_BASIC, ".md"))
+    ledger("CRATES_FETCH", crates=sorted(crates))
+    proc = run(["sudo", "-n", str(RUST_FETCH)], timeout=1800)
+    output = (proc.stdout + proc.stderr).strip()
+    if output:
+        print(output)
+    lock = rust_crate_dir() / "Cargo.lock"
+    if proc.returncode != 0 or not lock.is_file():
+        ledger("CRATES_FAILED", evidence=output[-400:])
+        raise Halt("CRATES", "the crates could not be fetched", output[-4000:])
+    ledger("CRATES_FETCHED", crates=sorted(crates))
+    commit_paths(written + [lock, LEDGER], "build: fetch the crates", "the crates")
+    print(f"fetched {len(crates)} crate(s) into {rust_vendor()}")
+    return 0
+
+
+def rust_vendor() -> Path:
+    try:
+        name = (SWA / "projects" / "CURRENT").read_text(encoding="utf-8").strip()
+    except OSError:
+        name = ""
+    return RUST_VENDOR / (name or "default")
+
+
+def rust_target_dir() -> Path:
+    return RUST_BUILD / "target" / rust_vendor().name
+
+
+def rust_env() -> dict[str, str]:
+    return {"RUSTUP_HOME": str(RUSTUP_HOME), "CARGO_HOME": str(RUST_BUILD / "cargo-home"),
+            "CARGO_TARGET_DIR": str(rust_target_dir()), "CARGO_NET_OFFLINE": "true",
+            "CARGO_TERM_COLOR": "never", "RUST_BACKTRACE": "0", "LC_ALL": "C", "LANG": "C",
+            "PATH": f"{RUST_BIN}:/usr/bin:/bin"}
+
+
+def rust_nextest_config() -> Path:
+    """nextest の設定を作業ツリーの外に書く。junit と成果物の置き場は作業ツリーの外。"""
+    store = rust_target_dir() / "nextest"
+    text = f"""[store]
+dir = "{store.as_posix()}"
+
+[profile.swa]
+fail-fast = false
+retries = 0
+
+[profile.swa.junit]
+path = "junit.xml"
+store-failure-output = true
+"""
+    path = RUST_BUILD / "nextest.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
+def rust_junit() -> Path:
+    return rust_target_dir() / "nextest" / "swa" / "junit.xml"
+
+
+def rust_vendor_args() -> list[str]:
+    """クレートのソースを vendor の置き場に置き換える設定。置き場が無ければ渡さない。"""
+    vendor = rust_vendor()
+    if not vendor.is_dir():
+        return []
+    return ["--config", 'source.crates-io.replace-with="swa-vendor"',
+            "--config", f'source.swa-vendor.directory="{vendor.as_posix()}"']
+
+
+def rust_test_binaries(files_test: list[str]) -> list[str]:
+    """テストファイルが作るテストのバイナリの名前。tests/ の直下のファイルの名前。"""
+    return [Path(f).stem for f in files_test if f.endswith(".rs")]
+
+
+def rust_build_failure(output: str) -> TestRun | None:
+    """コンパイルが通らなかった出力を読む。エラーの行が無ければ None。"""
+    crate = rust_crate_dir()
+    errors = []
+    for text, path, number in RUST_ERROR.findall(output):
+        full = path if path.startswith("/") else (crate / path).as_posix()
+        errors.append((full, f":{number}: error: {text}"))
+    kinds, lines, files = build_errors(errors)
+    if not kinds:
+        return None
+    return TestRun(0, 0, len(kinds), 0, kinds, [], chr(10).join(lines), failed_files=files)
+
+
+def rust_failure_kind(failure: ET.Element) -> str:
+    """nextest の失敗の種類。junit の type は終了コードしか持たないので、panic の文から読む。
+
+        "panicked at src/game/board.rs:3:34:\\nnot implemented: __stub__"  -> StubNotImplemented
+        "panicked at tests/board.rs:3:28:\\nassertion `left == right` failed" -> AssertionFailure
+        "panicked at tests/board.rs:6:63:\\nindex out of bounds: ..."         -> IndexOutOfBounds
+
+    スタブと実行時の誤りを先に見る。どれでもなく、テストのファイルで起きた panic は
+    アサーション（assert!、assert_eq!、panic!）だ。コードの側で起きたほかの panic は Panic。
+    """
+    message = (failure.text or failure.get("message") or "")
+    match = RUST_PANIC.search(message)
+    if not match:
+        return "<no panic message>" if message.strip() else "<no type>"
+    where, said = match.group(1), match.group(2).strip()
+    first = said.splitlines()[0] if said else ""
+    for pattern, kind in RUST_RUNTIME_PANICS:
+        if pattern.search(first):
+            return kind
+    if first.startswith("assertion"):
+        return "AssertionFailure"
+    try:
+        rel = (rust_crate_dir() / where).relative_to(PROJECT).as_posix()
+    except ValueError:
+        rel = where
+    return "AssertionFailure" if in_layout(rel, "tests") else "Panic"
+
+
+def rust_strip_block(text: str) -> str:
+    return RUST_MODS_BLOCK.sub("", text)
+
+
+def rust_parent_file(dirs: tuple[str, ...]) -> Path:
+    """`dirs` のモジュールを宣言するファイル。根なら lib.rs、ほかは隣の .rs か mod.rs。"""
+    if not dirs:
+        return SRC / "lib.rs"
+    folder = SRC.joinpath(*dirs)
+    sibling = folder.with_suffix(".rs")
+    return sibling if sibling.is_file() else folder / "mod.rs"
+
+
+def rust_module_tree() -> dict[Path, set[str]]:
+    """親のファイルと、そこで宣言する子のモジュールの名前。柵のコードの場所の .rs から作る。"""
+    wanted: dict[Path, set[str]] = {}
+    if not SRC.is_dir():
+        return wanted
+    for path in sorted(SRC.rglob("*.rs")):
+        rel = path.relative_to(SRC)
+        if rel.parts[0] == "bin" or (len(rel.parts) == 1 and path.name in RUST_ROOT_NAMES):
+            continue
+        # 区画しか持たない mod.rs はランナーが作ったもので、子が無くなれば消える。
+        if path.name == "mod.rs" and not rust_strip_block(
+                path.read_text(encoding="utf-8", errors="replace")).strip():
+            continue
+        parts = rel.parent.parts if path.name == "mod.rs" else rel.with_suffix("").parts
+        for depth in range(len(parts)):
+            wanted.setdefault(rust_parent_file(parts[:depth]), set()).add(parts[depth])
+    return wanted
+
+
+def rust_put_block(text: str, names: list[str]) -> str:
+    """ランナーの区画を `names` の宣言にする。無ければ消す。区画は内側の属性の後ろに置く。"""
+    block = "" if not names else (RUST_MODS_BEGIN + "\n"
+                                  + "".join(f"pub mod {name};\n" for name in names)
+                                  + RUST_MODS_END + "\n")
+    if RUST_MODS_BLOCK.search(text):
+        return RUST_MODS_BLOCK.sub(lambda _: block, text, count=1)
+    if not block:
+        return text
+    rows = text.splitlines(keepends=True)
+    at = 0
+    while at < len(rows) and (rows[at].lstrip().startswith(("#![", "//!"))
+                              or not rows[at].strip()):
+        at += 1
+    return "".join(rows[:at]) + block + "".join(rows[at:])
+
+
+def rust_write_mods() -> list[str]:
+    """クレートの根と各ディレクトリの宣言の区画を、柵の中のファイルに合わせる。
+
+    区画の外にすでに `mod x;` があれば、その名前は書かない。区画だけが残った
+    mod.rs は消す。書き換えたファイルを返す。
+    """
+    if LANGUAGE["name"] != "rust" or not SRC.is_dir():
+        return []
+    tree = rust_module_tree()
+    marked = {p for p in SRC.rglob("*.rs")
+              if RUST_MODS_BEGIN in p.read_text(encoding="utf-8", errors="replace")}
+    changed = []
+    for parent in sorted(set(tree) | marked):
+        text = parent.read_text(encoding="utf-8") if parent.exists() else ""
+        # kernel のクレートの根は no_std で始める。ランナーが作るときだけ書く。
+        if not parent.exists() and parent == SRC / "lib.rs" and rust_kernel():
+            text = KERNEL_LIB_HEADER
+        declared = {name for _, name in RUST_MOD_LINE.findall(rust_strip_block(text))}
+        new = rust_put_block(text, sorted(tree.get(parent, set()) - declared))
+        if new == text:
+            continue
+        rel = parent.relative_to(PROJECT).as_posix()
+        if not new.strip() and parent.name == "mod.rs":
+            parent.unlink()
+        else:
+            parent.parent.mkdir(parents=True, exist_ok=True)
+            parent.write_text(new, encoding="utf-8")
+            parent.chmod(0o664)
+        changed.append(rel)
+    return changed
+
+
+def rust_only_mods_changed(rel: str) -> bool:
+    """`rel` が HEAD とランナーの区画の中だけで違うなら真。"""
+    path = PROJECT / rel
+    if not rel.endswith(".rs") or not path.is_file():
+        return False
+    shown = run(["git", "show", f"HEAD:{rel}"], cwd=PROJECT)
+    before = shown.stdout if shown.returncode == 0 else ""
+    now = path.read_text(encoding="utf-8", errors="replace")
+    return RUST_MODS_BEGIN in now and rust_strip_block(now) == rust_strip_block(before)
+
+
+def rust_declarations(text: str, path: str) -> list[str]:
+    """Rust のファイルの公開の宣言を、契約と同じ書式で1行ずつ返す。本体は返さない。
+
+    トップレベルの pub の fn、struct、enum、trait、type、const、static と、
+    `impl 型 { pub fn ... }` の中の pub fn（`pub fn 型::名前(...)` の形）。
+    """
+    module = Path(path).with_suffix("").as_posix()
+    try:
+        module = Path(path).relative_to(LAYOUT["src"]).with_suffix("").as_posix()
+    except ValueError:
+        pass
+    module = re.sub(r"(?:^|/)(?:mod|lib)$", "", module).replace("/", "::")
+    where = f" -- defined in crate::{module}" if module else " -- defined in the crate root"
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+    lines: list[str] = []
+    depth = 0
+    impl: str | None = None
+    impl_depth = 0
+    i = 0
+    head = re.compile(
+        r"\s*(?:#\[[^\]]*\]\s*)*(pub(?:\([^)]*\))?\s+)?"
+        r"((?:const\s+|async\s+|unsafe\s+|extern\s+\"[^\"]*\"\s+)*fn\s+[A-Za-z_]\w*[^{;]*"
+        r"|struct\s+[A-Za-z_]\w*[^{;]*|enum\s+[A-Za-z_]\w*[^{;]*|trait\s+[A-Za-z_]\w*[^{;]*"
+        r"|type\s+[A-Za-z_]\w*[^;]*|(?:const|static)\s+[A-Za-z_]\w*\s*:[^=;]*"
+        r"|impl\b[^{;]*)")
+    while i < len(body):
+        ch = body[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if impl is not None and depth < impl_depth:
+                impl = None
+            i += 1
+            continue
+        at_top = depth == 0 or (impl is not None and depth == impl_depth)
+        match = head.match(body, i) if at_top and (i == 0 or body[i - 1] in "\n;{}") else None
+        if not match:
+            i += 1
+            continue
+        public, decl = match.group(1), " ".join(match.group(2).split())
+        i = match.end()
+        if decl.startswith("impl"):
+            if depth == 0:
+                target = re.search(r"(?:\bfor\s+)?([A-Za-z_]\w*)\s*(?:<[^{]*)?$", decl)
+                trait_impl = " for " in f" {decl} "
+                impl = None if trait_impl or not target else target.group(1)
+                impl_depth = depth + 1
+            continue
+        if not public:
+            continue
+        if impl is not None and depth == impl_depth:
+            if decl.startswith(("fn ", "const fn ", "async fn ", "unsafe fn ")):
+                decl = re.sub(r"\bfn\s+([A-Za-z_]\w*)", rf"fn {impl}::\1", decl, count=1)
+                lines.append(f"pub {decl}{where}")
+            continue
+        if decl.startswith(("struct ", "enum ")) and i < len(body) and body[i] == "{":
+            close = body.find("}", i)
+            fields = " ".join(body[i + 1:close].split()) if close > 0 else ""
+            if decl.startswith("struct ") and fields:
+                kept = [f.strip() for f in fields.split(",") if f.strip().startswith("pub ")]
+                decl += " { " + ", ".join(kept) + " }" if kept else ""
+            elif decl.startswith("enum ") and fields:
+                decl += " { " + fields + " }"
+        lines.append(f"pub {decl.rstrip()}{where}")
+    return lines
+
+
+def rust_facts() -> tuple[str, str, str]:
+    """Rust の計画に伝える、ツールチェーンとクレートについての事実。"""
+    toolchains = rust_toolchains()
+    channel = LANGUAGE.get("rust_channel", "stable")
+    runtime = (f"Toolchain: Rust {toolchains.get(channel) or channel} ({channel}), edition "
+               f"{RUST_EDITION} for a new crate; tests: cargo-nextest")
+    platform = "Platform: none. The code is a library crate; the tests use it as one."
+    text = """There is no screen here. Every criterion has to be checkable by a test that
+calls the library.
+
+Crates come from crates.io, but only the ones the basic design names in its
+`## 使うクレート` section, at the versions it names. They are fetched once,
+after the basic design is approved; after that nothing reaches the network,
+so a crate the design did not name cannot be used by any module.
+"""
+    return runtime, platform, text
+
+
+
+# --------------------------------------------------------------------------
+# Rust: QEMU の上のカーネル（持ち込む先 kernel）
+# --------------------------------------------------------------------------
+#
+# テストは2層ある。ロジックのテスト（単体、tests/<名前>.rs）はホストで nextest が走らせる。
+# QEMU のテスト（統合、tests/<名前>_qemu.rs）は、x86_64-unknown-none でカーネルとして
+# ビルドし、bootloader の BIOS のイメージにして QEMU で起動する。1回の起動で1つの
+# テストだけを走らせる。panic は巻き戻せず、1つが落ちると後のテストが判定を出せない。
+#
+# どのテストを走らせるかは、QEMU の fw_cfg（opt/swa/test）で渡す。"list" ならテストの
+# 名前を並べて抜ける。結果はシリアル（COM1）に1行で書き、isa-debug-exit で抜ける。
+# その道具はランナーが tests/swa_qemu/mod.rs に書き、どのテストも `mod swa_qemu;` で使う。
+QEMU = Path("/usr/bin/qemu-system-x86_64")
+# bootloader の BiosBoot でディスクイメージを作る道具。38-rust.sh が組んで凍結する。
+RUST_IMAGER = RUST_HOME / "imager" / "swa-imager"
+KERNEL_TARGET = "x86_64-unknown-none"
+QEMU_TIMEOUT = 60
+QEMU_LINE = re.compile(r"^swa-test (\S+) (ok|failed)(?: at ([^:\n]+):(\d+):(\d+))?:?[ ]?(.*)$")
+# QEMU は isa-debug-exit に書いた値 v を (v << 1) | 1 にして終わる。
+QEMU_SUCCESS, QEMU_FAILURE = (0x10 << 1) | 1, (0x11 << 1) | 1
+KERNEL_CRATES = {"bootloader_api": "0.11", "x86_64": "0.15", "uart_16550": "0.3"}
+KERNEL_LIB_HEADER = "#![cfg_attr(not(test), no_std)]\n"
+RUST_QEMU_SUPPORT = r'''// The runner writes this file. Do not edit it.
+//
+// Every QEMU test file uses it with `mod swa_qemu;`. The runner boots the test
+// kernel once per test and names the test through QEMU's fw_cfg "opt/swa/test";
+// the result goes to the serial port COM1 and QEMU exits through isa-debug-exit.
+#![allow(dead_code)]
+use core::fmt::Write;
+use core::panic::PanicInfo;
+use uart_16550::SerialPort;
+use x86_64::instructions::port::Port;
+
+const SUCCESS: u32 = 0x10;
+const FAILURE: u32 = 0x11;
+static mut CURRENT: &str = "";
+
+fn serial() -> SerialPort {
+    let mut port = unsafe { SerialPort::new(0x3F8) };
+    port.init();
+    port
+}
+
+fn exit(code: u32) -> ! {
+    unsafe { Port::new(0xf4).write(code) };
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn read_be32(data: &mut Port<u8>) -> u32 {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        value = (value << 8) | unsafe { data.read() } as u32;
+    }
+    value
+}
+
+fn selected(buf: &mut [u8; 16]) -> &str {
+    let mut select: Port<u16> = Port::new(0x510);
+    let mut data: Port<u8> = Port::new(0x511);
+    unsafe { select.write(0x19) };
+    let count = read_be32(&mut data);
+    for _ in 0..count {
+        let size = read_be32(&mut data);
+        let key = ((unsafe { data.read() } as u16) << 8) | unsafe { data.read() } as u16;
+        unsafe {
+            data.read();
+            data.read();
+        }
+        let mut name = [0u8; 56];
+        for byte in name.iter_mut() {
+            *byte = unsafe { data.read() };
+        }
+        if name.starts_with(b"opt/swa/test\0") {
+            unsafe { select.write(key) };
+            let n = (size as usize).min(buf.len());
+            for byte in buf[..n].iter_mut() {
+                *byte = unsafe { data.read() };
+            }
+            return core::str::from_utf8(&buf[..n]).unwrap_or("");
+        }
+    }
+    ""
+}
+
+/// Runs the one test the runner selected, or lists every test's name.
+pub fn run(tests: &'static [(&'static str, fn())]) -> ! {
+    let mut out = serial();
+    let mut buf = [0u8; 16];
+    let which = selected(&mut buf).trim();
+    if which == "list" || which.is_empty() {
+        for (name, _) in tests {
+            let _ = writeln!(out, "swa-test-name {}", name);
+        }
+        exit(SUCCESS)
+    }
+    let index: usize = which.parse().unwrap_or(usize::MAX);
+    let Some((name, test)) = tests.get(index) else { exit(FAILURE) };
+    unsafe { CURRENT = name };
+    test();
+    let _ = writeln!(out, "swa-test {} ok", name);
+    exit(SUCCESS)
+}
+
+/// Call it from the test file's `#[panic_handler]`.
+pub fn panic(info: &PanicInfo) -> ! {
+    let mut out = serial();
+    let name = unsafe { CURRENT };
+    match info.location() {
+        Some(at) => {
+            let _ = writeln!(out, "swa-test {} failed at {}:{}:{}: {}", name, at.file(),
+                             at.line(), at.column(), info.message());
+        }
+        None => {
+            let _ = writeln!(out, "swa-test {} failed: {}", name, info.message());
+        }
+    }
+    let _ = writeln!(out, "swa-test-end");
+    exit(FAILURE)
+}
+'''
+
+
+def rust_kernel() -> bool:
+    return LANGUAGE["name"] == "rust" and LANGUAGE.get("framework") == "kernel"
+
+
+def rust_is_qemu_test(path: str) -> bool:
+    return path.endswith("_qemu.rs")
+
+
+def rust_support_rel() -> str:
+    return f"{LAYOUT['tests']}/swa_qemu/mod.rs"
+
+
+def rust_write_support() -> None:
+    """QEMU のテストの道具を書く。kernel でなければ何もしない。"""
+    if not rust_kernel():
+        return
+    path = PROJECT / rust_support_rel()
+    if path.exists() and path.read_text(encoding="utf-8") == RUST_QEMU_SUPPORT:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(RUST_QEMU_SUPPORT, encoding="utf-8")
+    path.chmod(0o664)
+
+
+def rust_qemu_files() -> list[str]:
+    """柵のテストの場所にある QEMU のテストのファイル。"""
+    if not TESTS.is_dir():
+        return []
+    return sorted(p.relative_to(PROJECT).as_posix() for p in TESTS.glob("*_qemu.rs")
+                  if p.is_file())
+
+
+def rust_host_files() -> list[str]:
+    """柵のテストの場所にある、ホストで走らせるテストのファイル。"""
+    if not TESTS.is_dir():
+        return []
+    return sorted(p.relative_to(PROJECT).as_posix() for p in TESTS.glob("*.rs")
+                  if p.is_file() and not rust_is_qemu_test(p.name))
+
+
+def rust_refresh_manifest() -> None:
+    """新規のモードの Cargo.toml を、いまの設計とテストのファイルに合わせる。
+
+    QEMU のテストは harness = false の [[test]] が要るので、ファイルが増えるたびに
+    書き直す。依存は変わらないので Cargo.lock は動かない。
+    """
+    if LANGUAGE["name"] != "rust" or existing_mode():
+        return
+    manifest = rust_crate_dir() / "Cargo.toml"
+    if not manifest.exists():
+        return
+    crates, problems = rust_design_crates(read_texts(DOCS_BASIC, ".md"))
+    if problems:
+        return
+    text = rust_manifest(crates)
+    if manifest.read_text(encoding="utf-8") != text:
+        manifest.write_text(text, encoding="utf-8")
+
+
+def rust_runner_owned(rel: str) -> bool:
+    """ランナーが書く形のままのファイルなら真。ソルバーの書き込みとして数えない。"""
+    if rust_only_mods_changed(rel):
+        return True
+    path = PROJECT / rel
+    if rust_kernel() and rel == rust_support_rel():
+        return path.is_file() and path.read_text(encoding="utf-8") == RUST_QEMU_SUPPORT
+    manifest = rust_crate_dir() / "Cargo.toml"
+    if not existing_mode() and path == manifest and path.is_file():
+        crates, problems = rust_design_crates(read_texts(DOCS_BASIC, ".md"))
+        return not problems and path.read_text(encoding="utf-8") == rust_manifest(crates)
+    return False
+
+
+def rust_kernels(files: list[str], seconds: int) -> tuple[dict[str, Path], TestRun | None]:
+    """QEMU のテストをカーネルとしてビルドする。(バイナリの名前 → 実行ファイル, 失敗)。"""
+    argv = [str(CARGO), "build", "--manifest-path", str(rust_crate_dir() / "Cargo.toml"),
+            "--offline", "--locked", "--target", KERNEL_TARGET,
+            "--message-format=json-render-diagnostics", *rust_vendor_args()]
+    for name in rust_test_binaries(files):
+        argv += ["--test", name]
+    try:
+        proc = run(argv, cwd=PROJECT, env=rust_env(), timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return {}, TestRun(0, 0, 1, 0, [f"<timeout: the kernels did not build within "
+                                        f"{seconds}s>"], [], "")
+    if proc.returncode != 0:
+        return {}, rust_build_failure(proc.stderr) or TestRun(
+            0, 0, 1, 0, ["<build failed>"], [], (proc.stdout + proc.stderr)[-3000:])
+    kernels: dict[str, Path] = {}
+    for line in proc.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            kernels[message["target"]["name"]] = Path(message["executable"])
+    return kernels, None
+
+
+def qemu_boot(image: Path, which: str) -> tuple[int | None, str]:
+    """イメージを1回起動し、(終了コード, シリアルの出力) を返す。時間切れなら None。"""
+    argv = [str(QEMU), "-drive", f"format=raw,file={image}",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio",
+            "-display", "none", "-no-reboot", "-fw_cfg", f"name=opt/swa/test,string={which}"]
+    try:
+        proc = run(argv, cwd=PROJECT, env={"LC_ALL": "C", "LANG": "C", "PATH": "/usr/bin:/bin"},
+                   timeout=QEMU_TIMEOUT)
+    except subprocess.TimeoutExpired as expired:
+        out = expired.stdout or ""
+        return None, out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+    return proc.returncode, proc.stdout
+
+
+def qemu_case(suite: ET.Element, classname: str, name: str, code: int | None,
+              serial: str) -> None:
+    """1回の起動の結果を、nextest と同じ形の testcase にする。"""
+    case = ET.SubElement(suite, "testcase", {"name": name, "classname": classname})
+    lines = serial.splitlines()
+    for at, line in enumerate(lines):
+        match = QEMU_LINE.match(line)
+        if not match or match.group(1) != name:
+            continue
+        if match.group(2) == "ok" and code == QEMU_SUCCESS:
+            return
+        if match.group(2) == "failed":
+            said = [match.group(6)] + [rest for rest in lines[at + 1:]
+                                       if not rest.startswith("swa-test")]
+            where = (f"{match.group(3)}:{match.group(4)}:{match.group(5)}"
+                     if match.group(3) else "<unknown>:0:0")
+            failure = ET.SubElement(case, "failure", {"message": f"panicked at {where}"})
+            failure.text = f"thread '{name}' panicked at {where}:\n" + "\n".join(said).strip()
+            return
+    error = ET.SubElement(case, "error", {
+        "message": "<timeout: the kernel did not exit>" if code is None
+        else f"<kernel exited {code} without a verdict>"})
+    error.text = serial[-2000:]
+
+
+def rust_qemu_run(files: list[str], seconds: int) -> tuple[list[ET.Element], TestRun | None]:
+    """QEMU のテストを走らせ、nextest と同じ形の testsuite を返す。ビルドが落ちれば、その判定。"""
+    kernels, failed = rust_kernels(files, seconds)
+    if failed:
+        return [], failed
+    images = rust_target_dir() / "images"
+    images.mkdir(parents=True, exist_ok=True)
+    suites = []
+    crate = rust_import_name()
+    for binary in rust_test_binaries(files):
+        kernel = kernels.get(binary)
+        classname = f"{crate}::{binary}"
+        suite = ET.Element("testsuite", {"name": classname})
+        suites.append(suite)
+        if kernel is None:
+            case = ET.SubElement(suite, "testcase", {"name": binary, "classname": binary})
+            ET.SubElement(case, "failure", {"message": "the kernel was not built"})
+            continue
+        image = images / f"{binary}.img"
+        made = run([str(RUST_IMAGER), str(kernel), str(image)], cwd=PROJECT, timeout=seconds)
+        if made.returncode != 0:
+            raise ToolchainBroken("QEMU", "the image could not be made: "
+                                          + (made.stdout + made.stderr)[-2000:])
+        code, serial = qemu_boot(image, "list")
+        names = [line.split(" ", 1)[1].strip() for line in serial.splitlines()
+                 if line.startswith("swa-test-name ")]
+        if code != QEMU_SUCCESS or not names:
+            case = ET.SubElement(suite, "testcase", {"name": binary, "classname": binary})
+            error = ET.SubElement(case, "error", {
+                "message": f"<kernel did not list its tests: {binary}>"})
+            error.text = serial[-2000:]
+            continue
+        for index, name in enumerate(names):
+            code, serial = qemu_boot(image, str(index))
+            qemu_case(suite, classname, name, code, serial)
+    # parse_junit は数を testsuite の属性から読む。nextest が書くのと同じ属性を付ける。
+    for suite in suites:
+        cases = suite.findall("testcase")
+        suite.set("tests", str(len(cases)))
+        suite.set("failures", str(sum(1 for c in cases if c.find("failure") is not None)))
+        suite.set("errors", str(sum(1 for c in cases if c.find("error") is not None)))
+        suite.set("skipped", "0")
+    return suites, None
+
+
 def test_argv(files_test: list[str], xml_path: Path) -> tuple[list[str], dict[str, str]]:
     """判定を出すコマンドと、それに要る環境変数。
 
@@ -1835,12 +3023,23 @@ def test_argv(files_test: list[str], xml_path: Path) -> tuple[list[str], dict[st
         # テストのプログラムは柵のテストの場所を全部持つ。ステップのテストだけを
         # 走らせるのは、スイートの名前での絞り込みだ。DISABLED_ のテストも走らせる。
         # 走らせなければ、何も判定しないテストが通ったものとして数えられる。
-        argv = [str(CPP_BUILD / "out" / "loop_tests"), f"--gtest_output=xml:{xml_path}",
+        argv = [str(CPP_BUILD / "out" / "swa_tests"), f"--gtest_output=xml:{xml_path}",
                 "--gtest_also_run_disabled_tests"]
         suites = cpp_test_suites(files_test)
         if suites:
             argv.append("--gtest_filter=" + ":".join(f"{s}.*" for s in suites))
         return argv, dict(CPP_ENV)
+    if LANGUAGE["name"] == "rust":
+        # nextest はテストのバイナリごとにプロセスを分ける。ステップのテストだけを
+        # 走らせるのは、バイナリ（tests/ のファイル）の名前での絞り込みだ。
+        # --locked で、取りに行ったときの Cargo.lock の版から動かさない。
+        argv = [str(CARGO), "nextest", "run", "--manifest-path",
+                str(rust_crate_dir() / "Cargo.toml"), "--offline", "--locked",
+                "--profile", "swa", "--config-file", str(RUST_BUILD / "nextest.toml"),
+                "--no-tests=warn", *rust_vendor_args()]
+        for binary in rust_test_binaries([f for f in files_test if not rust_is_qemu_test(f)]):
+            argv += ["--test", binary]
+        return argv, rust_env()
     if LANGUAGE["name"] == "typescript":
         # `watch` ではなく `run`。vitest の既定は対話的で、永遠に止まったランナーは
         # 終わらないステップとまったく同じに見える。
@@ -1873,19 +3072,51 @@ def pytest_run(tag: str, files_test: list[str]) -> TestRun:
     xml_path.unlink(missing_ok=True)
     csharp = LANGUAGE["name"] == "csharp"
     cpp = LANGUAGE["name"] == "cpp"
+    rust = LANGUAGE["name"] == "rust"
+    if rust:
+        # Cargo.lock は crates fetch が書く。無ければクレートを取りに行っていない。
+        # 設計にもソルバーにも直せないので、中段に戻さずに止める。
+        if not (rust_crate_dir() / "Cargo.lock").is_file():
+            phase = tag.split("-")[0].upper()
+            ledger("TOOLCHAIN_FAILURE", step=NOW.get("step") or "-", phase=phase,
+                   evidence="there is no Cargo.lock")
+            raise ToolchainBroken(phase, "there is no Cargo.lock: the crates were never "
+                                         "fetched; run `crates fetch` first")
+        # クレートの根の宣言、QEMU のテストの道具、Cargo.toml を、いまの柵の中の
+        # ファイルに合わせてから組む。
+        rust_write_mods()
+        rust_write_support()
+        rust_refresh_manifest()
+        rust_nextest_config()
+        junit = rust_junit()
+        junit.unlink(missing_ok=True)
+        qemu_files = [f for f in (files_test or rust_qemu_files()) if rust_is_qemu_test(f)]
+        host_files = [f for f in files_test if not rust_is_qemu_test(f)]
     if csharp:
         problem = prepare_dotnet()
         if problem:
-            return TestRun(0, 0, 1, 0, ["<dotnet restore failed>"], [], problem)
+            phase = tag.split("-")[0].upper()
+            ledger("TOOLCHAIN_FAILURE", step=NOW.get("step") or "-", phase=phase,
+                   evidence=problem[-400:])
+            raise ToolchainBroken(phase, problem[-2000:])
     # C# と C++ は走らせる前にビルドする。Unity のプロジェクトでは数十秒かかる。
     seconds = max(TIMEOUTS["test"], LANGUAGE.get("min_test_timeout", 0))
     if cpp:
-        failed = cpp_build(seconds)
+        failed = cpp_build(seconds, tag.split("-")[0].upper())
         if failed:
             return failed
+    # kernel で QEMU のテストだけを走らせるときは、ホストの nextest を呼ばない。
+    # 絞り込みの無い nextest は QEMU のテストまでホストでビルドしようとする。
+    skip_host = rust and rust_kernel() and (
+        (files_test and not host_files) or (not files_test and not rust_host_files()))
+    if rust and rust_kernel() and not files_test and not skip_host:
+        argv, env = test_argv(rust_host_files(), xml_path)
     try:
-        # C# は build で呼ぶ。そこの global.json が SDK を決める（dotnet_global_json）。
-        proc = run(argv, cwd=DOTNET_BUILD if csharp else PROJECT, env=env, timeout=seconds)
+        if skip_host:
+            proc = subprocess.CompletedProcess(argv, 0, "", "")
+        else:
+            # C# は build で呼ぶ。そこの global.json が SDK を決める（dotnet_global_json）。
+            proc = run(argv, cwd=DOTNET_BUILD if csharp else PROJECT, env=env, timeout=seconds)
     except subprocess.TimeoutExpired:
         # 失敗ではなくエラーとして報告する。実際そうで、スイートは判定をまったく
         # 出していない。RED_GATE では R2 がそのまま拒み、VERIFY は失敗した試行と
@@ -1897,6 +3128,22 @@ def pytest_run(tag: str, files_test: list[str]) -> TestRun:
         failed = dotnet_build_failure(proc.stdout + proc.stderr)
         if failed:
             return failed
+    if rust:
+        if skip_host:
+            root = ET.Element("testsuites")
+        elif not junit.exists():
+            output = proc.stdout + proc.stderr
+            return rust_build_failure(output) or TestRun(
+                0, 0, 1, 0, [f"<test run died: exit status {proc.returncode}>"], [],
+                output[-3000:])
+        else:
+            root = ET.parse(junit).getroot()
+        if rust_kernel() and qemu_files:
+            suites, failed = rust_qemu_run(qemu_files, seconds)
+            if failed:
+                return failed
+            root.extend(suites)
+        ET.ElementTree(root).write(xml_path, encoding="utf-8", xml_declaration=True)
     if cpp and not xml_path.exists():
         # GoogleTest はレポートを最後にまとめて書く。範囲外の添字などでプログラムが
         # 落ちると、どのテストの判定も残らない。最後の [ RUN ] の行が、落ちたテストだ。
@@ -1993,25 +3240,17 @@ def parse_junit(xml_path: Path, output: str = "") -> TestRun:
             if case.get("name") == case.get("classname")
             for f in case.findall("failure"))
         output = (output + chr(10) + detail).strip()
-        return TestRun(
-            tests=max(0, total("tests") - len(uncompiled)),
-            failures=max(0, total("failures") - len(uncompiled)),
-            errors=total("errors") + len(uncompiled),
-            skipped=total("skipped"),
-            failure_kinds=kinds, failure_details=details,
-            passed_names=passed, output=output,
-            failed_files=sorted(set(broken + uncompiled)), skipped_names=no_verdict)
 
     return TestRun(
-        tests=total("tests"),
-        failures=total("failures"),
-        errors=total("errors"),
+        tests=max(0, total("tests") - len(uncompiled)),
+        failures=max(0, total("failures") - len(uncompiled)),
+        errors=total("errors") + len(uncompiled),
         skipped=total("skipped"),
         failure_kinds=kinds,
         failure_details=details,
         passed_names=passed,
         output=output,
-        failed_files=sorted(set(broken)),
+        failed_files=sorted(set(broken + uncompiled)),
         skipped_names=no_verdict,
     )
 
@@ -2071,15 +3310,30 @@ def record_usage(who: str, phase: str, data: dict) -> None:
     台帳には usage を丸ごと書く。画面には1行に要るものだけを出す。usage の
     中身は、キャッシュの内訳や iterations まで入っていて、1回の呼び出しで
     画面を数行占めていた。入力は、キャッシュから読んだ分と書いた分を足す。
-    read と write はそのうちのキャッシュの読み取りと書き込みで、`loop now` が
+    read と write はそのうちのキャッシュの読み取りと書き込みで、`swa now` が
     種類別の消費を数えるのに使う。
+
+    modelUsage がモデルごとのトークンの内訳を持つときは、そちらを足す。
+    サブエージェントは別のモデルで動き、その分は modelUsage にしか出ないことがある。
+    内訳は台帳に丸ごと残す。どれだけ親のモデルから助手のモデルに移ったかは、
+    内訳でしか読めない。
     """
     usage = data.get("usage") or {}
-    models = sorted(data.get("modelUsage") or {})
-    cache_read = int(usage.get("cache_read_input_tokens") or 0)
-    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-    tokens_in = int(usage.get("input_tokens") or 0) + cache_read + cache_write
-    tokens_out = int(usage.get("output_tokens") or 0)
+    model_usage = data.get("modelUsage") or {}
+    models = sorted(model_usage)
+    per_model = [u for u in model_usage.values() if isinstance(u, dict)]
+    if per_model and all("inputTokens" in u for u in per_model):
+        def total(key: str) -> int:
+            return sum(int(u.get(key) or 0) for u in per_model)
+        cache_read = total("cacheReadInputTokens")
+        cache_write = total("cacheCreationInputTokens")
+        tokens_in = total("inputTokens") + cache_read + cache_write
+        tokens_out = total("outputTokens")
+    else:
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
+        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+        tokens_in = int(usage.get("input_tokens") or 0) + cache_read + cache_write
+        tokens_out = int(usage.get("output_tokens") or 0)
     seconds = (data.get("duration_ms") or 0) / 1000
     cost = data.get("total_cost_usd")
     echo = (f"who={who} phase={phase} model={','.join(models) or '-'} "
@@ -2090,6 +3344,7 @@ def record_usage(who: str, phase: str, data: dict) -> None:
     ledger("USAGE", echo=echo, who=who, phase=phase,
            models=models,
            usage=data.get("usage"),
+           model_usage=data.get("modelUsage"),
            cost_usd=cost,
            duration_ms=data.get("duration_ms"),
            turns=data.get("num_turns"),
@@ -2136,7 +3391,7 @@ def infra_evidence(phase: str, text: str) -> str | None:
     for line in text.splitlines():
         if not INFRA_ERROR.search(line):
             continue
-        for raw in re.findall(rf"{re.escape(str(LOOP))}/[^\s'\"`,:;)]+", line):
+        for raw in re.findall(rf"{re.escape(str(SWA))}/[^\s'\"`,:;)]+", line):
             path = Path(raw)
             if any(path == root or root in path.parents for root in writable):
                 return line.strip()
@@ -2156,7 +3411,7 @@ def check_infra(phase: str, text: str) -> None:
 def call_solver(phase: str, brief: str, backend: str | None = None) -> str:
     """ソルバーにブリーフを1つだけ渡し、ほかには何も渡さない。
 
-    ブリーフは /srv/loop/brief（runner:solverw 0750）に書く。ソルバーは読めるが
+    ブリーフは /srv/swa/brief（runner:solverw 0750）に書く。ソルバーは読めるが
     書けず、存在する経路はそれだけだ。ここから 0700 runner の plan/ への道は
     無い。docs/ と ac/ も同じだ。だから「ソルバーは設計の全体を読んではならない」は、
     誰かが守る必要のある規則ではない。
@@ -2221,9 +3476,19 @@ def existing_requirements(step: dict, provided: set[str]) -> list[str]:
     return [line for line in existing_contracts() if declared_name(line) in wanted]
 
 
-def dep_contract_lines(step: dict, *, existing: bool = True) -> list[str]:
+def provided_lines(text: str) -> list[str]:
+    """契約のファイルの provides の行。読めなければ空。"""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    provides = value.get("provides") if isinstance(value, dict) else value
+    return [str(p) for p in provides] if isinstance(provides, list) else []
+
+
+def dep_contract_lines(step: dict) -> list[str]:
     """このステップが依存するすべてのステップの provides の行を、平らに並べる。
-    `existing` なら、requires が名指しする既存の宣言の行も足す。
+    requires が名指しする既存の宣言の行も足す。
 
     dep_contracts は同じものをブリーフ用に描く。そこではステップごとのまとまりに
     価値がある。スタブの生成に要るのは名前と置き場だけなので、行で渡す。
@@ -2231,29 +3496,22 @@ def dep_contract_lines(step: dict, *, existing: bool = True) -> list[str]:
     lines: list[str] = []
     for dep in step.get("depends_on", []):
         path = STATE / "contracts" / f"{safe_id(dep)}.json"
-        if not path.exists():
-            continue
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            continue
-        provides = value.get("provides") if isinstance(value, dict) else value
-        if isinstance(provides, list):
-            lines.extend(str(p) for p in provides)
-    if existing:
-        lines += existing_requirements(step, {declared_name(line) for line in lines})
-    return lines
+        if path.exists():
+            lines += provided_lines(path.read_text(encoding="utf-8"))
+    return lines + existing_requirements(step, {declared_name(line) for line in lines})
 
 
 def dep_contracts(step: dict) -> str:
     parts = []
+    provided: set[str] = set()
     for dep in step.get("depends_on", []):
         path = STATE / "contracts" / f"{safe_id(dep)}.json"
         if not path.exists():
             raise Halt("PLAN_LOAD", f"module {step['id']} depends on {dep}, which has no contract yet")
-        parts.append(f"From {dep}:\n{path.read_text(encoding='utf-8')}")
-    found = existing_requirements(step, {declared_name(line) for line
-                                         in dep_contract_lines(step, existing=False)})
+        text = path.read_text(encoding="utf-8")
+        parts.append(f"From {dep}:\n{text}")
+        provided |= {declared_name(line) for line in provided_lines(text)}
+    found = existing_requirements(step, provided)
     if found:
         parts.append("From the code already in the repository:\n" + "\n".join(found))
     return "\n\n".join(parts) if parts else "(none -- this module depends on nothing)"
@@ -2268,9 +3526,12 @@ def render_acceptance(step: dict) -> str:
 
 
 def test_files_section(step: dict) -> str:
-    """単体テストと統合テストの置き場。統合テストの条件が無ければ空。"""
+    """単体テストと統合テストの置き場。統合テストの条件が無ければ空。
+
+    変更はテストのファイルを1つしか持たない。どのテストも本物のコードに対して走る。
+    """
     kinds = {a.get("kind") or "unit" for a in step["acceptance"]}
-    if "integration" not in kinds:
+    if "integration" not in kinds or step.get("unit") == "change":
         return ""
     where = (f"Write the unit criteria in {step['files_test'][0]} and the integration "
              f"criteria in\n{step['files_test'][1]}." if len(step["files_test"]) > 1 else
@@ -2283,7 +3544,8 @@ real modules it requires -- no stand-ins, no mocks of them.
 
 
 def render_provides(step: dict) -> str:
-    return "\n".join(step["contracts"]["provides"])
+    return "\n".join(step["contracts"]["provides"]) or \
+        "(none -- every name this step touches keeps its signature)"
 
 
 def render_invariants(step: dict) -> str:
@@ -2340,10 +3602,19 @@ def brief_test_write(step: dict, context: str, broken: str = "",
     # goal は渡さない。テストは受け入れ条件から作るもので、これからソルバーに
     # 頼む実装の説明から作るものではない。
     acceptance = render_acceptance(step)
+    if step.get("unit") == "change":
+        task = "Write tests for the behaviour this change describes. Do not change the code."
+        red = change_red_note(step)
+    else:
+        task = "Write tests for the signatures above. Do not write an implementation."
+        red = f"""The implementation does not exist yet, so
+every test you write must fail when run against {LANGUAGE["stub_shape"]}.
+Do not weaken a test to make it pass, and do not create the module under test.
+{LANGUAGE["stub_note"]}"""
     return f"""{solver_material(step, context)}
 # Your task
 
-Write tests for the signatures above. Do not write an implementation.
+{task}
 
 # Acceptance criteria -- write exactly {step["expected_tests"]} tests, one per criterion
 {acceptance}
@@ -2351,10 +3622,25 @@ Write tests for the signatures above. Do not write an implementation.
 # Files you may create or modify
 {chr(10).join(step["files_test"])}
 {test_files_section(step)}
-Write nothing outside those paths. The implementation does not exist yet, so
-every test you write must fail when run against {LANGUAGE["stub_shape"]}.
-Do not weaken a test to make it pass, and do not create the module under test.
-{LANGUAGE["stub_note"]}{replaced_tests_section(replaced or [], step["expected_tests"])}{naming_note()}{compile_failure_section(broken)}{crash_section(crashed)}"""
+Write nothing outside those paths. {red}{replaced_tests_section(replaced or [], step["expected_tests"])}{naming_note()}{compile_failure_section(broken)}{crash_section(crashed)}"""
+
+
+def change_red_note(step: dict) -> str:
+    """変更のテストが、何に対して落ちなければならないか。"""
+    stubbed = ""
+    if step["contracts"]["provides"]:
+        stubbed = f"""
+The names under "Signatures this step provides" are replaced with stubs before
+the tests run: for those, the same rule as for any stub holds, and every test
+must fail against {LANGUAGE["stub_shape"]}.
+{LANGUAGE["stub_note"]}"""
+    return f"""The code you test already exists and
+already works; this change alters what it does. Every test you write must fail
+when run against the code as it is now, on an assertion: the behaviour it
+checks is the new behaviour, which the code does not have yet. A test the
+current code already passes never showed it can fail, and stops the step.
+Read the files this change edits to see how to call them.
+{stubbed}"""
 
 
 def compile_failure_section(broken: str) -> str:
@@ -2719,17 +4005,50 @@ def csharp_type_block(entry: dict) -> str:
 
 
 def csharp_namespace(path: str) -> str | None:
-    """新しいファイルの名前空間。柵の中のフォルダから作る（layout_note の決まり）。
+    """新しいファイルの名前空間（layout_note の決まり）。
 
+    同じフォルダの既存の .cs が多く使う名前空間に合わせる（csharp_folder_namespace）。
+    Unity のプロジェクトは名前空間を持たずに書かれることが多く、フォルダから作ると
+    グローバルの既存のコードから見えない。決まらなければ柵の中のフォルダから作る。
     根にあれば空文字（グローバル名前空間）。識別子にならないフォルダ名なら None。
     """
     prefix = LAYOUT["src"] + "/"
     if not path.startswith(prefix):
         return None
+    beside = csharp_folder_namespace(path)
+    if beside is not None:
+        return beside
     folders = path[len(prefix):].split("/")[:-1]
     if not all(re.fullmatch(r"[A-Za-z_]\w*", f) for f in folders):
         return None
     return ".".join(folders)
+
+
+def csharp_folder_namespace(path: str) -> str | None:
+    """作業ツリーで `path` と同じフォルダにある .cs が、いちばん多く使う名前空間。
+
+    ファイルの名前空間は最初の型のもの（csharp_file_namespace と同じ）。`path` 自身、
+    型の無いファイル、読めないファイルは数えない。数えるファイルが無いか、いちばんが
+    並べば None。
+    """
+    target = PROJECT / path
+    if not target.parent.is_dir():
+        return None
+    counts: dict[str, int] = {}
+    for other in sorted(target.parent.glob("*.cs")):
+        if other == target:
+            continue
+        try:
+            outline = csharp_outline(other.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if outline and outline["types"]:
+            ns = outline["types"][0]["namespace"]
+            counts[ns] = counts.get(ns, 0) + 1
+    ranked = sorted(counts.values(), reverse=True)
+    if not ranked or (len(ranked) > 1 and ranked[0] == ranked[1]):
+        return None
+    return max(counts, key=counts.get)
 
 
 def generate_csharp_stub(step: dict, requires: list[str],
@@ -2772,8 +4091,9 @@ def generate_csharp_stub(step: dict, requires: list[str],
                 entry["members"] += [m if m.endswith("}") else m + ";"
                                      for m in csharp_members(body)]
             else:
-                entry["members"] += [csharp_stub_member(m) for m in csharp_members(body)]
-                entry["specs"] += csharp_members(body)
+                members = csharp_members(body)
+                entry["members"] += [csharp_stub_member(m) for m in members]
+                entry["specs"] += members
             if name not in order:
                 order.append(name)
             continue
@@ -3032,10 +4352,7 @@ def brief_stub(step: dict, existing: list[str] | None = None) -> str:
     # 運ぶものがここにあると、それは忠実に実装され、それが覆う条件は一度も落ちる
     # のを見られないまま RED_GATE を通る（2026-08-18 にステップ S1 で痛い目を見て
     # 分かった）。
-    if LANGUAGE["name"] == "csharp":
-        # C# は番兵の値を使わない（CSHARP_STUB_BODY）。下の本文の半分は、値を
-        # 選ぶことの難しさについてで、ここでは要らない。
-        return f"""Create stubs only.
+    head = f"""Create stubs only.
 
 # Signatures to provide
 {render_provides(step)}
@@ -3043,7 +4360,11 @@ def brief_stub(step: dict, existing: list[str] | None = None) -> str:
 # Files you may create or modify
 {chr(10).join(step["files_write"])}
 {existing_files_section(existing or [])}
-Write each declaration with exactly the signature above. The body of every
+"""
+    if LANGUAGE["name"] == "csharp":
+        # C# は番兵の値を使わない（CSHARP_STUB_BODY）。下の本文の半分は、値を
+        # 選ぶことの難しさについてで、ここでは要らない。
+        return head + f"""Write each declaration with exactly the signature above. The body of every
 method, constructor and property accessor you write is exactly this one
 statement and nothing else:
 
@@ -3058,21 +4379,33 @@ with a cast throws InvalidCastException, which the runner rejects. Fields and
 auto-properties (`{{ get; set; }}`) stay as declared: they hold values and have
 no behaviour to stub.
 
-Put each type in the namespace that follows its folder under {LAYOUT["src"]}/,
-and add the `using` directives the signatures need. Implement no behaviour
-whatsoever.
+Put each type of a new file in the namespace that most `.cs` files already in
+its folder use (none declared: no `namespace` at all). With no such file, or
+an even split, use the namespace that follows its folder under
+{LAYOUT["src"]}/. A file that already exists keeps its namespace. Add the
+`using` directives the signatures need. Implement no behaviour whatsoever.
+"""
+    if LANGUAGE["name"] == "rust":
+        # Rust も番兵の値を使わない。C# と C++ と同じ理由で、印の付いた panic にする。
+        return head + f"""Write each declaration with exactly the signature above. A method written as
+`pub fn Board::score(&self) -> u32` goes in an `impl Board {{ ... }}` block in
+the type's file as `pub fn score(&self) -> u32`. The body of every function and
+method you write is exactly this one expression and nothing else:
+
+    {RUST_STUB_BODY}
+
+Keep the message "__stub__" exactly. The runner accepts a test that fails on
+this panic as a test that fails against the stub; any other panic rejects the
+step.
+
+Do not return values. Write a struct's fields and an enum's variants as
+declared: they hold values and have no behaviour to stub. Add the `use` lines
+the signatures need. Never write a `mod` line: the runner writes them. Mark
+nothing `unsafe`. Implement no behaviour whatsoever.
 """
     if LANGUAGE["name"] == "cpp":
         # C++ も番兵の値を使わない。C# と同じ理由で、印の付いた例外を投げる。
-        return f"""Create stubs only.
-
-# Signatures to provide
-{render_provides(step)}
-
-# Files you may create or modify
-{chr(10).join(step["files_write"])}
-{existing_files_section(existing or [])}
-Declare each name in its header with exactly the signature above, and define
+        return head + f"""Declare each name in its header with exactly the signature above, and define
 it in the `.cpp` of the same name. The body of every function and constructor
 you write is exactly this one statement and nothing else:
 
@@ -3088,17 +4421,9 @@ values and have no behaviour to stub, and an uninitialised one holds garbage
 that a test could pass against by chance.
 
 Every header starts with `#pragma once` and includes the headers its
-signatures need. Write ASCII only. Implement no behaviour whatsoever.
+signatures need. Implement no behaviour whatsoever.
 """
-    return f"""Create stubs only.
-
-# Signatures to provide
-{render_provides(step)}
-
-# Files you may create or modify
-{chr(10).join(step["files_write"])}
-{existing_files_section(existing or [])}
-Each function must have exactly the signature above and must return a
+    return head + f"""Each function must have exactly the signature above and must return a
 CONSPICUOUS SENTINEL: a value of the declared return type that no correct
 implementation would produce for any input. For a str return a marker such as
 "__stub__"; for an int something like -999999; for a list a list holding one
@@ -3228,13 +4553,22 @@ def original_code_section(step: dict) -> str:
         diffs.append(diff)
     if not diffs:
         return ""
-    return """
+    if step.get("unit") == "change" and not step["contracts"]["provides"]:
+        lead = """
+# The code before this step
+The files differ from the last commit: an earlier attempt of this step changed
+them. Lines starting with `-` below are the original code.
+
+"""
+    else:
+        lead = """
 # The code before this step
 The stub replaced the bodies of the members this step changes. Lines starting
 with `-` below are the original code; that is where your work starts, not from
 the stub.
 
-""" + "\n".join(diffs) + """
+"""
+    return lead + "\n".join(diffs) + """
 Edit the original code, do not rewrite it. Keep its branches, its calls and its
 structure, and change only what the tests need: if a new case is required, add
 an `else if` (or a `case`) to the existing chain rather than replacing the
@@ -3245,10 +4579,13 @@ that does the job, and call it.
 
 
 def brief_impl(step: dict, context: str, tests_text: str, last_failure: str) -> str:
+    task = ("Make the tests pass by changing the existing code as this change describes."
+            if step.get("unit") == "change" else
+            "Make the tests pass by implementing the signatures above.")
     return f"""{solver_material(step, context)}
 # Your task
 
-Make the tests pass by implementing the signatures above.
+{task}
 
 # Goal
 {step["goal"]}
@@ -3409,11 +4746,21 @@ def modules_of(files_write: list[str]) -> list[str]:
 CONTRACT_BLOCK = re.compile(r"^```ndjson contract[ \t]*\r?\n(.*?)^```[ \t]*$", re.M | re.S)
 CONTRACT_OPEN = re.compile(r"^```ndjson contract\b", re.M)
 OVERVIEW_HEADING = "## 概要"
+# 既存のモードの基本設計だけが持つ節。規約の節は概要と一緒にソルバーへ渡す。
+CURRENT_HEADING = "## 現状の構成"
+SCOPE_HEADING = "## 変更の範囲"
+CONVENTIONS_HEADING = "## 守る規約"
+# 仕様書が書いていないことを、プランナーがコードを読んで決めた節。人は基本設計の承認で
+# これを読み、承認したものは中段で仕様書の続きとして扱う。
+DECIDED_HEADING = "## コードから決めたこと"
+EXISTING_HEADINGS = (CURRENT_HEADING, SCOPE_HEADING, CONVENTIONS_HEADING, DECIDED_HEADING)
 BEHAVIOUR_HEADING = "## 振る舞い"
 CONTRACT_HEADING = "## 契約"
 JAPANESE = re.compile(r"[぀-ヿ一-鿿]")
 # モジュールの id は src/ の下のパスから拡張子を落としたもの（`game/board`）。
 MODULE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_-]*)*")
+# 変更の名前。テストのファイル名になり、C# ではクラス名、C++ ではスイート名になる。
+CHANGE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 KINDS = {"unit", "integration"}
 CRITERION_KEYS = {"case", "kind", "given", "then"}
 
@@ -3475,11 +4822,26 @@ def norm_sig(sig: str) -> str:
 
 
 def parse_contract(text: str) -> tuple[list[dict], list[dict], list[str]]:
-    """契約のブロックを読む。(provides, requires, 問題) を返す。"""
+    """モジュールの契約のブロックを読む。(provides, requires, 問題) を返す。"""
+    _, provides, requires, problems = read_contract(text, change=False)
+    return provides, requires, problems
+
+
+def parse_change_contract(text: str) -> tuple[list[str], list[dict], list[dict], list[str]]:
+    """変更の契約のブロックを読む。(edits, provides, requires, 問題) を返す。
+
+    変更の契約は、触る既存のファイルを edits の行で挙げる。provides の行は、
+    署名が変わる名前と新しく足す名前だけで、どのファイルに置くかを in で言う。
+    """
+    return read_contract(text, change=True)
+
+
+def read_contract(text: str, change: bool) -> tuple[list[str], list[dict], list[dict], list[str]]:
     opened = len(CONTRACT_OPEN.findall(text))
     blocks = CONTRACT_BLOCK.findall(text)
     if opened != 1 or len(blocks) != 1:
-        return [], [], [f"has {opened} `ndjson contract` block(s); exactly one is required"]
+        return [], [], [], [f"has {opened} `ndjson contract` block(s); exactly one is required"]
+    edits: list[str] = []
     provides: list[dict] = []
     requires: list[dict] = []
     problems: list[str] = []
@@ -3492,7 +4854,24 @@ def parse_contract(text: str) -> tuple[list[dict], list[dict], list[str]]:
         except json.JSONDecodeError as bad:
             problems.append(f"contract line {n} is not JSON: {bad.msg}")
             continue
-        if isinstance(value, dict) and "provides" in value:
+        if change and isinstance(value, dict) and "edits" in value:
+            if set(value) != {"edits"} or not isinstance(value["edits"], str) \
+                    or not value["edits"].strip():
+                problems.append(f'contract line {n}: an edits line is {{"edits": <the existing '
+                                f'file, as its path under {LAYOUT["src"]}/ without the '
+                                f'extension>}}')
+                continue
+            edits.append(value["edits"].strip())
+        elif change and isinstance(value, dict) and "provides" in value:
+            if set(value) != {"provides", "in"} \
+                    or not all(isinstance(value[k], str) and value[k].strip() for k in value):
+                problems.append(f'contract line {n}: a provides line of a change is '
+                                f'{{"provides": <signature>, "in": <one of the files it '
+                                f'edits>}}')
+                continue
+            provides.append({"sig": norm_sig(value["provides"]), "entry": False,
+                             "in": value["in"].strip()})
+        elif isinstance(value, dict) and "provides" in value:
             sig = value["provides"]
             if set(value) - {"provides", "entry"} or not isinstance(sig, str) \
                     or not sig.strip() or not isinstance(value.get("entry", False), bool):
@@ -3509,12 +4888,18 @@ def parse_contract(text: str) -> tuple[list[dict], list[dict], list[str]]:
                 continue
             requires.append({"sig": norm_sig(value["requires"]), "from": value["from"].strip()})
         else:
-            problems.append(f"contract line {n} is neither a provides nor a requires line")
-    return provides, requires, problems
+            problems.append(f"contract line {n} is neither "
+                            f"{'an edits, ' if change else 'a '}provides nor a requires line")
+    return edits, provides, requires, problems
 
 
-def parse_ac(text: str | None, where: str) -> tuple[list[dict], list[str]]:
-    """受け入れ条件の JSON を読む。(条件, 問題) を返す。"""
+def parse_ac(text: str | None, where: str,
+             every_case: bool = True) -> tuple[list[dict], list[str]]:
+    """受け入れ条件の JSON を読む。(条件, 問題) を返す。
+
+    `every_case` なら normal、boundary、error のすべてを求める。変更は求めない。
+    変えない振る舞いは既存のテストが守り、条件が確かめるのは変える振る舞いだけだ。
+    """
     if text is None:
         return [], [f"{where}: missing; every module has acceptance criteria"]
     try:
@@ -3550,7 +4935,7 @@ def parse_ac(text: str | None, where: str) -> tuple[list[dict], list[str]]:
                             f"so its test passes before anything is implemented (R4)")
         kept.append(c)
     missing = CASES - {c["case"] for c in kept}
-    if kept and missing:
+    if kept and missing and every_case:
         problems.append(f"{where}: has no criterion of case {sorted(missing)}")
     return kept, problems
 
@@ -3580,6 +4965,12 @@ def module_test_files(module_id: str, integration: bool, unit: bool = True) -> l
         names = [f"{tests}/{dotted}.test.ts", f"{tests}/{dotted}.integration.test.ts"]
     elif language == "csharp":
         names = [f"{folder}{name}Tests.cs", f"{folder}{name}IntegrationTests.cs"]
+    elif language == "rust":
+        # cargo は tests/ の直下のファイルだけをテストのバイナリにする。
+        # kernel の統合テストは QEMU で起動するカーネルで、名前の _qemu で見分ける。
+        flat = module_id.replace("/", "_")
+        second = "_qemu" if LANGUAGE.get("framework") == "kernel" else "_integration"
+        names = [f"{tests}/{flat}.rs", f"{tests}/{flat}{second}.rs"]
     else:
         names = [f"{folder}{name}Test.cpp", f"{folder}{name}IntegrationTest.cpp"]
     if not integration:
@@ -3634,50 +5025,152 @@ def head_files(prefix: str) -> set[str]:
     return set(filter(None, listing.stdout.split("\0"))) if listing.returncode == 0 else set()
 
 
-def design_problems(docs: dict[str, str],
-                    acs: dict[str, str]) -> tuple[dict[str, dict], list[str]]:
-    """詳細設計仕様書と受け入れ条件を読み、形を確かめる。(モジュール, 問題) を返す。"""
-    if not docs:
-        return {}, ["there is no module design: write at least one modules/<path>.md"]
+def edit_hint(edit: str, head: set[str]) -> str:
+    """edits に書いた名前と同じ名前のファイルを HEAD から探し、エラー文に足す。
+
+    プランナーは探したパスを知らされないと、柵の名前を付けたり外したりして同じ
+    検査で落ち続ける。柵の外にしか無ければ、柵の場所が誤っていて、直せるのは人だけだ。
+    """
+    name = edit.rstrip("/").rpartition("/")[2]
+    src = LAYOUT["src"]
+    found = sorted(f for f in head_files(".") | head
+                   for s in LANGUAGE["module_suffixes"]
+                   if f == name + s or f.endswith("/" + name + s))
+    inside = sorted({f[len(src) + 1:-len(s)] for f in found if in_layout(f, "src")
+                     for s in LANGUAGE["module_suffixes"] if f.endswith(s)})
+    if inside:
+        return f"; the last commit has {', '.join(inside[:5])} under {src}/, so write that"
+    if found:
+        return (f"; {', '.join(found[:5])} is outside the write fence {src}/, so no unit can "
+                f"edit it; if it is the file meant, the fence is wrong and a human has to "
+                f"move it")
+    return ""
+
+
+def is_change(unit_id: str) -> bool:
+    return unit_id.startswith(CHANGE_PREFIX)
+
+
+def doc_problems(where: str, text: str) -> list[str]:
+    """モジュールと変更の仕様書に共通の見出しと、日本語で書かれているか。"""
+    problems = [f"{where}: needs exactly one `{heading}` section"
+                for heading in (BEHAVIOUR_HEADING, CONTRACT_HEADING)
+                if heading_count(text, heading) != 1]
+    if not is_japanese(text):
+        problems.append(f"{where}: is not written in Japanese")
+    return problems
+
+
+def shape_problems(unit_id: str, provides: list[dict]) -> list[str]:
+    """中身の形を書かずに渡す型。後のモジュールはこの1行しか渡されない。"""
+    problems = []
+    for p in provides:
+        bare = shapeless_types(p["sig"])
+        if bare:
+            problems.append(
+                f"形: {unit_id} provides `{p['sig']}` with {', '.join(bare)} left "
+                f"unparameterised; a later module is handed this line and nothing "
+                f"else, so the contents have to be in it ({LANGUAGE['shape_example']})")
+    return problems
+
+
+def design_problems(docs: dict[str, str], acs: dict[str, str],
+                    changes: dict[str, str] | None = None) -> tuple[dict[str, dict], list[str]]:
+    """詳細設計仕様書と受け入れ条件を読み、形を確かめる。(単位, 問題) を返す。
+
+    単位はモジュールと変更で、変更の id は changes/<名前>。変更は既存のモードに
+    しか無く、既存のモードのモジュールは新しいファイルにしか置けない。
+    """
+    changes = changes or {}
+    if not docs and not changes:
+        return {}, ["there is no module design: write at least one modules/<path>.md"
+                    + (" or changes/<name>.md" if existing_mode() else "")]
     modules: dict[str, dict] = {}
     problems: list[str] = []
+    head: set[str] | None = None
+    if changes and not existing_mode():
+        problems.append("changes/: changes are for the existing mode only; this run is in "
+                        "the new mode, so every piece of work is a module")
+        changes = {}
     for mid, text in sorted(docs.items()):
         where = f"modules/{mid}.md"
         if not MODULE_ID.fullmatch(mid):
             problems.append(f"{where}: the path does not name a source file under "
                             f"{LAYOUT['src']}/ (letters, digits, '_' and '-' only)")
             continue
+        if is_change(mid + "/"):
+            problems.append(f"{where}: {CHANGE_PREFIX} is kept for the changes; put the "
+                            f"module somewhere else")
+            continue
+        if LANGUAGE["name"] == "rust":
+            parts = mid.split("/")
+            if any(not re.fullmatch(r"[a-z_][a-z0-9_]*", part) for part in parts) \
+                    or parts[-1] in ("mod", "lib", "main") or parts[0] == "bin":
+                problems.append(f"{where}: a Rust module is a snake_case path that is not lib, "
+                                f"main, mod or under bin/; the runner writes the crate root")
+                continue
+        if existing_mode():
+            head = head_files(LAYOUT["src"]) if head is None else head
+            there = [f for f in module_files(mid) if f in head]
+            if there:
+                problems.append(f"{where}: {', '.join(there)} already exists. A module is a "
+                                f"new file; change an existing file with a change "
+                                f"(changes/<name>.md) instead of rewriting it")
         provides, requires, bad = parse_contract(text)
-        problems += [f"{where}: {b}" for b in bad]
-        for heading in (BEHAVIOUR_HEADING, CONTRACT_HEADING):
-            if heading_count(text, heading) != 1:
-                problems.append(f"{where}: needs exactly one `{heading}` section")
-        if not is_japanese(text):
-            problems.append(f"{where}: is not written in Japanese")
+        problems += [f"{where}: {b}" for b in bad] + doc_problems(where, text)
         if not bad and not provides:
             problems.append(f"{where}: the contract provides nothing")
-        for p in provides:
-            bare = shapeless_types(p["sig"])
-            if bare:
-                problems.append(
-                    f"形: {mid} provides `{p['sig']}` with {', '.join(bare)} left "
-                    f"unparameterised; a later module is handed this line and nothing "
-                    f"else, so the contents have to be in it ({LANGUAGE['shape_example']})")
+        problems += shape_problems(mid, provides)
         criteria, bad_ac = parse_ac(acs.get(mid), f"ac/{mid}.json")
         problems += bad_ac
         if any(c["kind"] == "integration" for c in criteria) and not requires:
             problems.append(f"ac/{mid}.json: has integration criteria, but {mid} requires "
                             f"nothing from another module")
         modules[mid] = {
-            "id": mid, "doc": text, "provides": provides, "requires": requires,
-            "criteria": criteria, "files": module_files(mid),
+            "id": mid, "unit": "module", "doc": text, "provides": provides,
+            "requires": requires, "criteria": criteria, "files": module_files(mid),
             "files_test": module_test_files(
                 mid, any(c["kind"] == "integration" for c in criteria),
                 unit=any(c["kind"] != "integration" for c in criteria)),
             "design": text_digest(text + "\0" + (acs.get(mid) or "")),
         }
-    for mid in sorted(set(acs) - set(docs)):
-        problems.append(f"ac/{mid}.json: there is no modules/{mid}.md for it")
+    for name, text in sorted(changes.items()):
+        cid = CHANGE_PREFIX + name
+        where = f"changes/{name}.md"
+        if not CHANGE_NAME.fullmatch(name):
+            problems.append(f"{where}: a change's name is one word of letters, digits and "
+                            f"'_', starting with a letter; it names the change's tests")
+            continue
+        edits, provides, requires, bad = parse_change_contract(text)
+        problems += [f"{where}: {b}" for b in bad] + doc_problems(where, text)
+        if not bad and not edits:
+            problems.append(f"{where}: the contract names no file it edits; add an "
+                            f'{{"edits": <file>}} line for each existing file it touches')
+        head = head_files(LAYOUT["src"]) if head is None else head
+        for edit in edits:
+            if not MODULE_ID.fullmatch(edit) \
+                    or not any(f in head for f in module_files(edit)):
+                problems.append(f"{where}: edits {edit}, which is not a file under "
+                                f"{LAYOUT['src']}/ in the last commit (looked for "
+                                f"{' or '.join(module_files(edit))}); a new file is a "
+                                f"module (modules/<path>.md)" + edit_hint(edit, head))
+        for p in provides:
+            if p["in"] not in edits:
+                problems.append(f"{where}: provides `{p['sig']}` in {p['in']}, which is not "
+                                f"one of the files it edits")
+        problems += shape_problems(cid, provides)
+        criteria, bad_ac = parse_ac(acs.get(cid), f"ac/{cid}.json", every_case=False)
+        problems += bad_ac
+        modules[cid] = {
+            "id": cid, "unit": "change", "doc": text, "edits": edits,
+            "provides": provides, "requires": requires, "criteria": criteria,
+            "files": [f for edit in edits for f in module_files(edit)],
+            "files_test": module_test_files(cid, False),
+            "design": text_digest(text + "\0" + (acs.get(cid) or "")),
+        }
+    for mid in sorted(set(acs) - set(docs) - {CHANGE_PREFIX + name for name in changes}):
+        problems.append(f"ac/{mid}.json: there is no "
+                        f"{mid if is_change(mid) else 'modules/' + mid}.md for it")
     # テストのファイル名は、C# のクラス名や C++ のスイート名になる。重なると、
     # 2つのモジュールのテストが同じ名前で選ばれる。
     owners: dict[str, str] = {}
@@ -3690,11 +5183,30 @@ def design_problems(docs: dict[str, str],
     return modules, problems
 
 
+def change_providers(modules: dict[str, dict], source: str, name: str) -> list[str]:
+    """既存のファイル `source` に名前 `name` を置く変更。"""
+    return sorted(cid for cid, c in modules.items() if c.get("unit") == "change"
+                  and any(p["in"] == source and declared_name(p["sig"]) == name
+                          for p in c["provides"]))
+
+
 def module_deps(modules: dict[str, dict]) -> dict[str, list[str]]:
-    """モジュールごとの、この設計の中の依存先。"""
-    return {mid: sorted({r["from"] for r in m["requires"]
-                         if r["from"] in modules and r["from"] != mid})
-            for mid, m in modules.items()}
+    """単位ごとの、この設計の中の依存先。
+
+    requires の from はファイルを指す。この設計のモジュールならそのモジュールに、
+    既存のファイルで、その名前を変更が置くなら、その変更に依存する。
+    """
+    deps: dict[str, list[str]] = {}
+    for mid, m in modules.items():
+        found: set[str] = set()
+        for r in m["requires"]:
+            if r["from"] in modules and not is_change(r["from"]):
+                found.add(r["from"])
+            else:
+                found.update(change_providers(modules, r["from"], declared_name(r["sig"])))
+        found.discard(mid)
+        deps[mid] = sorted(found)
+    return deps
 
 
 def module_order(modules: dict[str, dict]) -> tuple[list[str], list[str]]:
@@ -3728,8 +5240,19 @@ def interface_problems(modules: dict[str, dict]) -> list[str]:
     for mid, module in sorted(modules.items()):
         for r in module["requires"]:
             name, source = declared_name(r["sig"]), r["from"]
+            providers = [cid for cid in change_providers(modules, source, name) if cid != mid]
             if source == mid:
                 problems.append(f"存在: {mid} requires `{name}` from itself")
+            elif is_change(source):
+                problems.append(f"存在: {mid} requires `{name}` from {source}; `from` names "
+                                f"a file, so name the file the change puts it in")
+            elif providers:
+                sigs = {p["sig"] for cid in providers for p in modules[cid]["provides"]
+                        if p["in"] == source and declared_name(p["sig"]) == name}
+                if r["sig"] not in sigs:
+                    problems.append(f"署名の一致: {mid} requires `{r['sig']}` from "
+                                    f"{source}, where {', '.join(providers)} puts "
+                                    f"`{sorted(sigs)[0]}`")
             elif source in modules:
                 sig = provided[source].get(name)
                 if sig is None:
@@ -3756,7 +5279,10 @@ def interface_problems(modules: dict[str, dict]) -> list[str]:
                         f"on such a cycle: {', '.join(cycle)}")
     used = {(r["from"], declared_name(r["sig"]))
             for m in modules.values() for r in m["requires"]}
+    # 変更が置く名前は、既存のコードがすでに呼んでいる。未使用には数えない。
     for mid, module in sorted(modules.items()):
+        if is_change(mid):
+            continue
         for p in module["provides"]:
             if not p["entry"] and (mid, declared_name(p["sig"])) not in used:
                 problems.append(f"未使用: {mid} provides `{declared_name(p['sig'])}`, which no "
@@ -3779,32 +5305,45 @@ def design_digest(modules: dict[str, dict]) -> str:
 
 
 def basic_problems(docs: dict[str, str]) -> list[str]:
-    """基本設計仕様書の形。概要の節がちょうど1つあり、日本語で書いてある。"""
+    """基本設計仕様書の形。概要の節がちょうど1つあり、日本語で書いてある。
+    既存のモードでは、現状の構成、変更の範囲、守る規約、コードから決めたことの節も
+    ちょうど1つずつある。
+    """
     if not docs:
         return ["there is no basic design: write at least one basic/<name>.md"]
     problems = []
-    overviews = sum(heading_count(text, OVERVIEW_HEADING) for text in docs.values())
-    if overviews != 1:
-        problems.append(f"the basic design needs exactly one `{OVERVIEW_HEADING}` section "
-                        f"across its files, not {overviews}")
+    headings = (OVERVIEW_HEADING,) + (EXISTING_HEADINGS if existing_mode() else ())
+    for heading in headings:
+        count = sum(heading_count(text, heading) for text in docs.values())
+        if count != 1:
+            problems.append(f"the basic design needs exactly one `{heading}` section "
+                            f"across its files, not {count}")
     for name, text in sorted(docs.items()):
         if not is_japanese(text):
             problems.append(f"basic/{name}.md: is not written in Japanese")
+    if LANGUAGE["name"] == "rust":
+        problems += rust_design_crates(docs)[1]
     return problems
 
 
-def basic_overview() -> str:
-    """基本設計仕様書の概要の節。"""
+def basic_section(heading: str) -> str:
+    """基本設計仕様書の `heading` の節。無ければ空。"""
     for text in read_texts(DOCS_BASIC, ".md").values():
-        found = section(text, OVERVIEW_HEADING)
+        found = section(text, heading)
         if found is not None:
             return found
     return ""
 
 
+def basic_overview() -> str:
+    """基本設計仕様書の概要の節。"""
+    return basic_section(OVERVIEW_HEADING)
+
+
 def current_design() -> tuple[dict[str, dict], list[str]]:
-    """docs/modules/ と ac/ にある、いまの設計。"""
-    return design_problems(read_texts(DOCS_MODULES, ".md"), read_texts(AC, ".json"))
+    """docs/modules/、docs/changes/ と ac/ にある、いまの設計。"""
+    return design_problems(read_texts(DOCS_MODULES, ".md"), read_texts(AC, ".json"),
+                           read_texts(DOCS_CHANGES, ".md"))
 
 
 # --------------------------------------------------------------------------
@@ -3836,28 +5375,67 @@ tests after the solver has finished and hands the failures to the next attempt.
 """
 
 
-def module_context(module: dict, modules: dict[str, dict], overview: str) -> str:
+def conventions_section() -> str:
+    """既存のモードで、基本設計の守る規約の節と、既存のコードを読ませる指示。
+    新規のモードでは空。"""
+    if not existing_mode():
+        return ""
+    conventions = basic_section(CONVENTIONS_HEADING)
+    return f"""
+## The conventions of the existing code
+The code you write goes into a project that already exists. The basic design
+states the conventions its code follows, written in Japanese. Follow them in
+every line you write:
+
+{conventions or "(not written)"}
+
+Before you write, read the files next to the ones you write and the existing
+code you call, and write the way they do. If the project already has
+something that does the job, call it instead of writing it again. If you have
+the scout helper, hand it the wide searches.
+"""
+
+
+# コードとテストのコメントは、人が読むので日本語で書かせる。名前は英語のまま。
+COMMENTS_NOTE = """## Comments
+Write every comment in Japanese, in the code and in the tests alike: doc
+comments and docstrings included. Names -- of types, functions, variables,
+tests -- stay in English.
+"""
+
+
+def module_context(module: dict, modules: dict[str, dict], deps: list[str],
+                   overview: str) -> str:
     """ソルバーに渡す背景。システムの目的、置き方、自分の設計、依存先の振る舞い。
 
     ソルバーは docs/ を読めないので、要る部分だけをランナーが渡す。署名は契約の
     節から別に渡す（dep_contracts と render_provides）。
     """
-    deps = module_deps(modules)[module["id"]]
     behaviours = "\n\n".join(
         f"### {dep}\n{section(modules[dep]['doc'], BEHAVIOUR_HEADING) or '(not written)'}"
         for dep in deps) or "(none -- this module uses no other module of this design)"
+    if module.get("unit") == "change":
+        this = f"""## This change: {module["id"]} (edits {", ".join(module["files"])})
+This step changes behaviour in code that already exists. Its detailed design,
+written in Japanese, says what changes. Every other behaviour of these files
+stays as it is: the tests already in the repository check it. Names whose
+signature changes or that are new are listed under "Signatures this step
+provides" below; every other name keeps its signature."""
+    else:
+        this = f"""## This module: {module["id"]} ({", ".join(module["files"])})
+Its detailed design, written in Japanese. The signatures it provides are listed
+under "Signatures this step provides" below."""
     return f"""## What the system is for
 The overview of the basic design, written in Japanese:
 
 {overview or "(not written)"}
-
+{conventions_section()}
 ## How the code is laid out
 {layout_text(LANGUAGE["layout_note"]).strip()}
 
+{COMMENTS_NOTE}
 {solver_tools_note()}
-## This module: {module["id"]} ({", ".join(module["files"])})
-Its detailed design, written in Japanese. The signatures it provides are listed
-under "Signatures this step provides" below.
+{this}
 
 {without_contract(module["doc"])}
 
@@ -3874,13 +5452,19 @@ def build_tasks(modules: dict[str, dict], stage: dict) -> dict:
     steps = []
     for mid in order:
         module = modules[mid]
+        change = module.get("unit") == "change"
         steps.append({
             "id": mid,
+            "unit": "change" if change else "module",
             "kind": "integration" if deps[mid] else "unit",
-            "goal": f"Implement the module {mid} so that its design above holds.",
+            "goal": (f"Change the existing code so that the behaviour the change {mid} "
+                     f"describes above holds." if change else
+                     f"Implement the module {mid} so that its design above holds."),
             "depends_on": deps[mid],
             "contracts": {
-                "provides": [legacy_line(p["sig"], module["files"])
+                # 変更の provides は、置くファイルを in で言う。
+                "provides": [legacy_line(p["sig"], module_files(p["in"]) if change
+                                         else module["files"])
                              for p in module["provides"]],
                 "requires": [legacy_line(r["sig"], module_files(r["from"]))
                              for r in module["requires"]],
@@ -3892,10 +5476,11 @@ def build_tasks(modules: dict[str, dict], stage: dict) -> dict:
             "expected_tests": len(module["criteria"]),
             "max_attempts": 3,
             "design": module["design"],
-            "context": module_context(module, modules, overview),
+            "context": module_context(module, modules, deps[mid], overview),
         })
     return {"version": 2, "language": stage.get("language") or LANGUAGE["name"],
             "framework": stage.get("framework") or LANGUAGE["framework"],
+            "mode": stage.get("mode") or "new",
             "digest": design_digest(modules), "steps": steps}
 
 
@@ -3967,9 +5552,14 @@ def write_stage(**changes) -> dict:
 
 
 def use_stage_language(stage: dict) -> None:
-    """段に記録した言語と持ち込む先を使う。"""
+    """段に記録した言語と持ち込む先、モードを使う。"""
     if stage.get("language"):
         load_settings({"language": stage["language"], "framework": stage.get("framework")})
+    RUN["mode"] = stage.get("mode") or "new"
+
+
+def existing_mode() -> bool:
+    return RUN["mode"] == "existing"
 
 
 def refuse(message: str) -> int:
@@ -3990,13 +5580,18 @@ def tracked(rel: str) -> bool:
     return bool(run(["git", "ls-files", "--", rel]).stdout.strip())
 
 
+def has_files(path: Path) -> bool:
+    """ファイルか、下にファイルを持つディレクトリなら真。空のディレクトリは git に渡せない。"""
+    return path.is_file() or (path.is_dir() and any(p.is_file() for p in path.rglob("*")))
+
+
 def commit_paths(paths: list[Path], message: str, what: str) -> None:
     """`paths` の変更だけをコミットして送る。変更が無ければ何もしない。
 
     作業ツリーにほかの変更（止まったモジュールの試行）が残っていても、それは入れない。
     """
     rel = [p.relative_to(PROJECT).as_posix() for p in paths]
-    rel = [r for r in rel if (PROJECT / r).exists() or tracked(r)]
+    rel = [r for r in rel if has_files(PROJECT / r) or tracked(r)]
     if not rel:
         return
     run(["git", "add", "-A", "--"] + rel, check=True)
@@ -4046,7 +5641,7 @@ def cmd_spec_import() -> int:
                     found[path.relative_to(HUMAN_SPEC).as_posix()] = path.read_bytes()
     if not found:
         return refuse(f"no specification at {HUMAN_SPEC}; put the files there "
-                      f"(`loop go <file>` does)")
+                      f"(`swa go <file>` does)")
     if DOCS_SPEC.is_dir():
         shutil.rmtree(DOCS_SPEC)
     for rel, data in found.items():
@@ -4089,7 +5684,7 @@ def spec_text() -> str:
 # ファイルを置き換えられない。planner-run は umask 002 で動くので、プランナーが
 # 作ったものもランナーが消せる。
 
-PLANNER_PARTS = {"basic": ".md", "modules": ".md", "ac": ".json"}
+PLANNER_PARTS = {"basic": ".md", "modules": ".md", "changes": ".md", "ac": ".json"}
 
 
 def share_with_planner(path: Path, directory: bool) -> None:
@@ -4242,11 +5837,63 @@ def draft_with_retry(brief_for, check, parts: set[str], tag: str) -> list[str]:
 
 
 def planner_reads_note() -> str:
-    return layout_text(f"""
-The code already in the repository is under {PROJECT}/{{SRC}}/. You may read it
-with Read, Grep and Glob to learn what exists and how it is written. You cannot
-write it, and you never see the tests.
+    note = layout_text(f"""
+The repository is at {PROJECT}/, and its code is under {PROJECT}/{{SRC}}/. You may
+read it with Read, Grep and Glob to learn what exists and how it is written:
+everything except the tests ({{TESTS}}/) and the runner's own plan/, docs/, ac/,
+.runner/ and .git/. You cannot write it, and you never see the tests.
 """)
+    if existing_mode():
+        note += """
+This run changes code that already exists. Before you design anything, read the
+code the specification touches: the files, how they call one another, and how
+they are written. If you have the scout helper, hand it the wide searches.
+
+The specification may be short. It says what the human wants, not every detail,
+because the code already answers most of the rest. Where the specification is
+silent, find the answer in the code: which data and types already exist, which
+file owns the behaviour, how the code already does something similar, and
+where the new behaviour hooks in. Do not stop at what the specification names;
+follow the calls until you know. Decide nothing that neither the specification
+nor the code supports: where both are silent, pick the smallest choice that
+works and say so.
+"""
+    return note
+
+
+def existing_basic_note() -> str:
+    """既存のモードの基本設計に求める3つの節。新規のモードでは空。"""
+    if not existing_mode():
+        return ""
+    return f"""
+This run changes code that already exists, so the basic design also has exactly
+one of each of these sections across its files:
+
+- `{CURRENT_HEADING}` -- how the code this change touches is put together now:
+  its files, what each is responsible for, and how they call one another. Only
+  what the change touches, read from the code, not guessed.
+- `{SCOPE_HEADING}` -- what this run changes, what it adds, and what it leaves
+  alone. Each piece of work downstream is one of two kinds, and this section
+  says which:
+    a module  -- one NEW source file. Name its path.
+    a change  -- one behaviour that changes in code that already exists. Name
+                 the behaviour and every existing file it touches. One change
+                 may touch several files, and one file may be touched by
+                 several changes.
+  An existing file is only ever touched by changes, never rewritten as a
+  module.
+- `{CONVENTIONS_HEADING}` -- the conventions the existing code follows, which
+  every new or changed line must follow too: naming, how the code is split
+  into layers, how errors are handled, and the existing helpers to call
+  instead of writing new ones. Concrete names from the code belong here. Every
+  solver receives this section along with the overview.
+- `{DECIDED_HEADING}` -- every decision the specification did not make and you
+  made from the code, one per line: what you decided, and the file (with the
+  name in it) you read it from. Mark a decision that neither the specification
+  nor the code settled as a guess. The person reads this section to approve
+  the design, so a decision missing from it is one they never saw. If the
+  specification settled everything, write that.
+"""
 
 
 def brief_basic(spec: str, comment: str, feedback: str = "") -> str:
@@ -4280,11 +5927,56 @@ e.g. `basic/design.md`. Write it in Japanese.
   holds data -- is not a module; it belongs to the module that uses it, or to
   one shared types module.
 - What this version will not do.
-
+{existing_basic_note()}
 Write nothing outside `basic/`. Do not write the modules' detailed design yet;
 that comes after the person approves this.
 {comment_section(comment)}{feedback_section(feedback)}
 Output nothing but the files. Do not restate the design in your final message.
+"""
+
+
+def existing_modules_note() -> str:
+    """既存のモードで、変更の書き方。新規のモードでは空。"""
+    if not existing_mode():
+        return ""
+    return f"""
+# Changes: this run changes code that already exists
+
+The basic design's `{DECIDED_HEADING}` holds what the specification left open
+and the human approved. Treat it as part of the specification.
+
+The basic design's `{SCOPE_HEADING}` says which work is a module and which is a
+change. A module is a NEW file, written as above; a module whose file already
+exists under {{SRC}}/ is rejected. A change is one behaviour that changes in
+code that already exists, and it is written as two files:
+
+- `changes/<name>.md` -- the change's detailed design. `<name>` is one word of
+  letters, digits and '_', starting with a letter (e.g. `ScoreBonus`); it
+  names the change's tests. The same two sections as a module. Under
+  `{BEHAVIOUR_HEADING}`: which behaviour changes, how it is now and how it will
+  be, and where in the files.
+- `ac/changes/<name>.json` -- its acceptance criteria, in the same form as a
+  module's.
+
+A change's contract line is one of:
+
+    {{"edits": "<path>"}}
+    {{"provides": "<signature>", "in": "<path>"}}
+    {{"requires": "<signature>", "from": "<path>"}}
+
+- `edits` names an existing file the change touches, one line per file.
+  `<path>` is the file's path under {{SRC}}/ without the extension.
+- `provides` lists only a name whose signature changes or that is new, and
+  `in` is the file it edits that holds it. A name that keeps its signature is
+  not listed: the change edits its body.
+- A module or change that uses a name a change puts in a file requires it with
+  `from` naming that file, copied exactly as the change's provides line has it.
+
+A change's tests run against the code as it is now before anything is
+changed. So every criterion of a change must be false for the current code:
+state the new behaviour, not something the code already does. A change's
+criteria check only what it changes and need not have all three cases. What
+stays the same is checked by the tests already in the repository.
 """
 
 
@@ -4301,10 +5993,12 @@ def brief_modules(spec: str, basic: str, open_: list[str] | None, comment: str,
 A module failed downstream, and the person chose the modules whose design is
 wrong: {", ".join(open_)}.
 
-Change only modules/<module>.md and ac/<module>.json for those. Every other
-file under modules/ and ac/ must stay exactly as it is, and you may not add or
-remove a module: the runner compares every other file with the approved design
-and rejects any difference. The basic design does not change either.
+Change only modules/<module>.md and ac/<module>.json for those (for a change,
+changes/<name>.md and ac/changes/<name>.json). Every other file under
+modules/, changes/ and ac/ must stay exactly as it is, and you may not add or
+remove a module or a change: the runner compares every other file with the
+approved design and rejects any difference. The basic design does not change
+either.
 """
     return layout_text(f"""You are the planner. Split the basic design below into modules, and write the
 detailed design (詳細設計仕様書) and the acceptance criteria of each module.
@@ -4366,7 +6060,7 @@ A contract line is one of:
   code calls, a library's public API.
 
 {LANGUAGE["contract_note"]}
-
+{existing_modules_note()}
 # The acceptance criteria
 
     {{"criteria": [
@@ -4423,44 +6117,72 @@ def check_basic_out() -> list[str]:
 
 
 def check_modules_out(open_: list[str] | None, docs: dict[str, str],
-                      acs: dict[str, str]) -> list[str]:
+                      acs: dict[str, str], changes: dict[str, str] | None = None) -> list[str]:
     """プランナーが書いた詳細設計を確かめる。差し戻しでは、指定外の変更を拒む。"""
+    changes = changes or {}
     new_docs = read_texts(PLANNER_OUT / "modules", ".md")
+    new_changes = read_texts(PLANNER_OUT / "changes", ".md")
     new_acs = read_texts(PLANNER_OUT / "ac", ".json")
     problems = []
     if open_ is not None:
-        for name, before, after in (("modules", docs, new_docs), ("ac", acs, new_acs)):
+        # 変更の文書は changes/ の下の名前で、単位の id は changes/<名前>。
+        # どちらも単位の id で突き合わせる。
+        for name, before, after, prefix in (
+                ("modules", docs, new_docs, ""), ("changes", changes, new_changes, CHANGE_PREFIX),
+                ("ac", acs, new_acs, "")):
             suffix = PLANNER_PARTS[name]
-            for mid in sorted(set(before) | set(after)):
-                if mid not in open_ and before.get(mid) != after.get(mid):
-                    problems.append(f"差し戻し: {name}/{mid}{suffix} changed, but only "
+            for key in sorted(set(before) | set(after)):
+                if prefix + key not in open_ and before.get(key) != after.get(key):
+                    problems.append(f"差し戻し: {name}/{key}{suffix} changed, but only "
                                     f"{', '.join(open_)} may change")
-    modules, shape = design_problems(new_docs, new_acs)
+    modules, shape = design_problems(new_docs, new_acs, new_changes)
     problems += shape
     if not shape:
         problems += interface_problems(modules)
     return problems
 
 
-def cmd_basic_draft(language: str | None, framework: str | None) -> int:
+def cmd_basic_draft(language: str | None, framework: str | None,
+                    mode: str | None = None) -> int:
     """仕様書から基本設計仕様書を書かせる。人の意見があれば渡す。"""
     stage = read_stage()
     refused = in_stage(stage, "upstream")
     if refused:
         return refuse(refused)
-    if language or framework:
-        language = language or stage.get("language") or "python"
+    # モードは最初の基本設計で刻む。言語より前に確かめ、断るときは何も書かない。
+    # 言語だけが刻まれた段は、モードが無かったころに始めた走行で、新規として続ける。
+    if mode and stage.get("mode") and mode != stage["mode"]:
+        return refuse(f"refusing: this run is in the {stage['mode']} mode, and the mode "
+                      f"cannot change; start a new project instead")
+    if not mode and not stage.get("mode") and not stage.get("language"):
+        return refuse(f"refusing: name the mode the first time, with --mode "
+                      f"({' or '.join(MODES)})")
+    # 言語と持ち込む先も最初の基本設計で刻む。同じ値を渡し直すのは構わない。
+    if stage.get("language"):
+        if language and language != stage["language"]:
+            return refuse(f"refusing: this run is in {stage['language']}, and the language "
+                          f"cannot change; start a new project instead")
+        if framework and framework != stage.get("framework"):
+            return refuse(f"refusing: this run uses {stage.get('framework')}, and the "
+                          f"framework cannot change; start a new project instead")
+    elif language or framework:
+        language = language or "python"
         load_settings({"language": language, "framework": framework})
         stage = write_stage(language=language, framework=LANGUAGE["framework"])
     elif not stage.get("language"):
         return refuse("refusing: name the language the first time, with --language")
+    if mode and not stage.get("mode"):
+        stage = write_stage(mode=mode)
     use_stage_language(stage)
+    refused = unity_problem() or encoding_problem() or rust_problem()
+    if refused:
+        return refuse(refused)
     spec = spec_text()
     if not spec:
         return refuse(f"refusing: there is no specification in {DOCS_SPEC}; run spec import")
     comment = human_comment()
     ledger("BASIC_DRAFT", language=LANGUAGE["name"], framework=LANGUAGE["framework"],
-           comment=bool(comment))
+           mode=RUN["mode"], comment=bool(comment))
     prepare_planner_out({"basic": read_texts(DOCS_BASIC, ".md")})
     problems = draft_with_retry(lambda feedback: brief_basic(spec, comment, feedback),
                                 check_basic_out, {"basic"}, "BASIC_DRAFT_CHECK")
@@ -4481,19 +6203,20 @@ def cmd_basic_draft(language: str | None, framework: str | None) -> int:
     return 0
 
 
-def cmd_basic_approve() -> int:
+def cmd_basic_approve(by: str = "human") -> int:
     """基本設計を承認して中段へ流す。"""
     stage = read_stage()
     refused = in_stage(stage, "upstream")
     if refused:
         return refuse(refused)
+    use_stage_language(stage)   # 既存のモードなら、3つの節も確かめる
     problems = basic_problems(read_texts(DOCS_BASIC, ".md"))
     if problems:
         for problem in problems:
             print(problem, file=sys.stderr)
         return 2
     write_stage(stage="midstream", open=None, critiqued=None)
-    ledger("BASIC_APPROVE")
+    ledger("BASIC_APPROVE", by=by)
     commit_paths([STAGE_FILE, LEDGER], "stage: approve the basic design", "the stage")
     print("basic design approved; next: modules draft")
     return 0
@@ -4508,7 +6231,7 @@ def interface_record(modules: dict[str, dict], problems: list[str]) -> dict:
                         if any(p["entry"] for p in m["provides"])}}
 
 
-def cmd_modules_draft() -> int:
+def cmd_modules_draft(by: str = "human") -> int:
     """基本設計からモジュールの詳細設計と受け入れ条件を書かせ、クリティックに1回読ませる。"""
     stage = read_stage()
     refused = in_stage(stage, "midstream")
@@ -4519,16 +6242,26 @@ def cmd_modules_draft() -> int:
         return refuse("refusing: a module failed downstream; choose the modules whose "
                       "design is wrong with `reopen <module>...` first")
     use_stage_language(stage)
+    refused = unity_problem()
+    if refused:
+        return refuse(refused)
     spec = spec_text()
     basic = "\n\n".join(f"--- basic/{name}.md ---\n{text}"
                         for name, text in read_texts(DOCS_BASIC, ".md").items())
     docs, acs = read_texts(DOCS_MODULES, ".md"), read_texts(AC, ".json")
+    changes = read_texts(DOCS_CHANGES, ".md")
     comment = human_comment()
-    ledger("MODULES_DRAFT", open=open_, comment=bool(comment))
-    prepare_planner_out({"modules": docs, "ac": acs})
+    ledger("MODULES_DRAFT", open=open_, comment=bool(comment), by=by)
+    # 変更は既存のモードにしか無い。新規のモードでは changes/ を置かず、プランナーが
+    # 書いても読まずに消す。
+    parts = {"modules": docs, "ac": acs}
+    if existing_mode():
+        parts["changes"] = changes
+    prepare_planner_out(parts)
     problems = draft_with_retry(
         lambda feedback: brief_modules(spec, basic, open_, comment, feedback),
-        lambda: check_modules_out(open_, docs, acs), {"modules", "ac"}, "MODULES_DRAFT_CHECK")
+        lambda: check_modules_out(open_, docs, acs, changes), set(parts),
+        "MODULES_DRAFT_CHECK")
     if problems:
         for problem in problems:
             print("  " + problem, file=sys.stderr)
@@ -4537,6 +6270,10 @@ def cmd_modules_draft() -> int:
         return 2
     only = None if open_ is None else set(open_)
     write_texts(DOCS_MODULES, read_texts(PLANNER_OUT / "modules", ".md"), ".md", only)
+    if existing_mode():
+        write_texts(DOCS_CHANGES, read_texts(PLANNER_OUT / "changes", ".md"), ".md",
+                    None if only is None else
+                    {mid[len(CHANGE_PREFIX):] for mid in only if is_change(mid)})
     write_texts(AC, read_texts(PLANNER_OUT / "ac", ".json"), ".json", only)
     modules, _ = current_design()
     INTERFACE.write_text(json.dumps(interface_record(modules, []), ensure_ascii=False,
@@ -4545,7 +6282,7 @@ def cmd_modules_draft() -> int:
     HUMAN_COMMENT.unlink(missing_ok=True)
     write_stage(critiqued=None)
     ledger("MODULES_WRITTEN", modules=sorted(modules))
-    commit_paths([DOCS_MODULES, INTERFACE, STAGE_FILE, LEDGER],
+    commit_paths([DOCS_MODULES, DOCS_CHANGES, INTERFACE, STAGE_FILE, LEDGER],
                  "docs: write the module design", "the module design")
     clear_planner_out()
     return cmd_modules_critique()
@@ -4561,8 +6298,18 @@ def cmd_modules_draft() -> int:
 
 
 def brief_critique(spec: str, basic: str, modules: dict[str, dict]) -> str:
-    designs = "\n\n".join(f"--- modules/{mid}.md ---\n{m['doc']}"
+    # 変更の id は changes/<名前> で、文書の置き場もその名前になる。
+    designs = "\n\n".join(f"--- {mid if is_change(mid) else 'modules/' + mid}.md ---\n{m['doc']}"
                           for mid, m in sorted(modules.items()))
+    changes_note = "" if not existing_mode() else f"""
+A design under changes/ is a change to code that already exists: its edits
+lines name the existing files it touches. Behaviour it does not name stays as
+it is, and the tests already in the repository keep it so.
+
+The specification may be short. The basic design's `{DECIDED_HEADING}` holds
+what it left open, decided from the code and approved by the human. Treat it
+as part of the specification.
+"""
     return f"""Below are a specification, the basic design made from it, and the detailed
 design of every module. Your role and your task follow after them.
 
@@ -4574,7 +6321,7 @@ design of every module. Your role and your task follow after them.
 
 # The module designs
 {designs}
-
+{changes_note}
 # Your role
 
 You are the critic. You review the module design once. Nothing has been built
@@ -4623,6 +6370,9 @@ def cmd_modules_critique() -> int:
     refused = in_stage(stage, "midstream")
     if refused:
         return refuse(refused)
+    if stage.get("open") == []:
+        return refuse("refusing: a module failed downstream; choose the modules whose "
+                      "design is wrong with `reopen <module>...` first")
     use_stage_language(stage)
     modules, problems = current_design()
     if problems:
@@ -4630,7 +6380,7 @@ def cmd_modules_critique() -> int:
             print(problem, file=sys.stderr)
         return 2
     digest = design_digest(modules)
-    basic = "\n\n".join(f"--- basic/{name}.md ---\n{text}"
+    basic ="\n\n".join(f"--- basic/{name}.md ---\n{text}"
                         for name, text in read_texts(DOCS_BASIC, ".md").items())
     ledger("CRITIQUE", digest=digest)
     clear_critique()
@@ -4641,11 +6391,10 @@ def cmd_modules_critique() -> int:
     CRITIQUE.write_text(json.dumps({"digest": digest, "findings": findings["modules"]},
                                    ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     CRITIQUE.chmod(0o644)
-    write_critique_for_human(1, findings, waiting=False)
+    write_critique_for_human(findings)
     write_stage(critiqued=digest)
     commit_paths([CRITIQUE, STAGE_FILE, LEDGER], "plan: critique the module design",
                  "the critique")
-    # 行頭の `=== critique ` は、loop_now.py が走行ログから指摘を探す目印。
     print("=== critique of the module design ===")
     print(render_findings(findings))
     print("next: modules approve, or write a comment and run modules draft again")
@@ -4675,7 +6424,7 @@ def discard_modules(mids: list[str], tasks: dict | None) -> None:
             (STATE / kind / f"{safe_id(mid)}.json").unlink(missing_ok=True)
 
 
-def cmd_modules_approve() -> int:
+def cmd_modules_approve(by: str = "human") -> int:
     """詳細設計を承認して下流へ流す。設計が変わった緑のモジュールは流し直す。"""
     stage = read_stage()
     refused = in_stage(stage, "midstream")
@@ -4685,6 +6434,9 @@ def cmd_modules_approve() -> int:
         return refuse("refusing: a module failed downstream; choose the modules whose "
                       "design is wrong with `reopen <module>...` first")
     use_stage_language(stage)
+    refused = unity_problem()
+    if refused:
+        return refuse(refused)
     modules, problems = current_design()
     if not problems:
         problems = interface_problems(modules)
@@ -4713,7 +6465,7 @@ def cmd_modules_approve() -> int:
     INTERFACE.chmod(0o644)
     FAILURE.unlink(missing_ok=True)
     write_stage(stage="downstream", open=None)
-    ledger("MODULES_APPROVE", digest=digest, order=[s["id"] for s in tasks["steps"]])
+    ledger("MODULES_APPROVE", digest=digest, order=[s["id"] for s in tasks["steps"]], by=by)
     commit_paths([STAGE_FILE, INTERFACE, FAILURE, LEDGER], "stage: approve the module design",
                  "the stage")
     print(f"module design approved; next: run --all "
@@ -4746,20 +6498,21 @@ def clean_tree() -> None:
         (STATE / "freeze" / f"{safe_id(s['id'])}.json").unlink(missing_ok=True)
 
 
-def cmd_reopen(mids: list[str]) -> int:
-    """詳細設計を直すモジュールを人が選び、中段に戻す。"""
+def cmd_reopen(mids: list[str], by: str = "human") -> int:
+    """詳細設計を直すモジュールを人が選び、中段に戻す。Auto なら止まったモジュールを戻す。"""
     stage = read_stage()
     refused = in_stage(stage, "midstream", "downstream", "review")
     if refused:
         return refuse(refused)
-    known = set(read_texts(DOCS_MODULES, ".md"))
+    known = set(read_texts(DOCS_MODULES, ".md")) \
+        | {CHANGE_PREFIX + name for name in read_texts(DOCS_CHANGES, ".md")}
     unknown = sorted(set(mids) - known)
     if unknown or not mids:
         return refuse(f"refusing: not a module of this design: {', '.join(unknown) or '(none)'}; "
                       f"the modules are {', '.join(sorted(known))}")
     clean_tree()
     write_stage(stage="midstream", open=sorted(set(mids)), critiqued=stage.get("critiqued"))
-    ledger("SENT_BACK", modules=sorted(set(mids)))
+    ledger("SENT_BACK", modules=sorted(set(mids)), by=by)
     commit_paths([STAGE_FILE, LEDGER], f"stage: send {', '.join(sorted(set(mids)))} back "
                  f"to the module design", "the stage")
     print(f"back in the midstream; the planner may change {', '.join(sorted(set(mids)))}. "
@@ -4788,6 +6541,17 @@ def fail_module(step: dict, halt: Halt, attempt: int, run_: TestRun | None) -> N
     involved = failed_modules(step, run_)
     failed = "\n".join(f"- {k}" for k in (run_.failure_kinds if run_ else [])) \
         or "(記録なし)"
+    # モジュールが書かないファイルのビルドが落ちたなら、設計より先に箱を疑う。
+    # 参照の無い Unity のプロジェクトでは、既存のファイルがすべてここに並ぶ。
+    mine = set(step.get("files_write", []))
+    untouched = [k[len("<build failed: "):-1] for k in (run_.failure_kinds if run_ else [])
+                 if k.startswith("<build failed: ") and k[len("<build failed: "):-1] not in mine]
+    suspect = "" if not untouched else (
+        f"このモジュールが書かないファイル（{', '.join(untouched[:3])}"
+        f"{' ほか' + str(len(untouched) - 3) + '件' if len(untouched) > 3 else ''}）の"
+        f"ビルドが落ちている。設計より先に、箱の参照（Unity なら `swa-unity-refs`）と"
+        f"取り込んだコードを疑う。箱を直したら、`swa reopen {step['id']}` のあと "
+        f"`swa approve` で設計を変えずに流し直す。\n\n")
     FAILURE.write_text(f"""# 下流で止まったモジュール: {step["id"]}
 
 - 位相: {halt.phase}
@@ -4807,7 +6571,7 @@ def fail_module(step: dict, halt: Halt, attempt: int, run_: TestRun | None) -> N
 
 ## 次にすること
 
-詳細設計を直すモジュールを `loop reopen <モジュール>...` で選ぶ。複数選べる。
+{suspect}詳細設計を直すモジュールを `swa reopen <モジュール>...` で選ぶ。複数選べる。
 """, encoding="utf-8")
     FAILURE.chmod(0o644)
     write_stage(stage="midstream", open=[])
@@ -4835,12 +6599,234 @@ def cmd_status() -> int:
     """段と、モジュールごとの状態。"""
     stage = read_stage()
     print(f"stage: {stage.get('stage') or '(not started)'}")
+    if stage.get("stage"):
+        print(f"mode: {stage.get('mode') or 'new'}")
     if stage.get("open"):
         print(f"open for the planner: {', '.join(stage['open'])}")
     elif stage.get("open") == []:
         print("waiting: choose the modules to fix with reopen")
+    if stage.get("language"):
+        use_stage_language(stage)
+        refused = unity_problem()
+        if refused:
+            print(refused.replace("refusing: ", "blocked: ", 1))
     for row in steps_now():
         print(f"  {row['state']:8} {row['id']}")
+    print(f"approval: {read_auto()}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Auto/Manual
+# --------------------------------------------------------------------------
+#
+# Manual では、人が上流と中段のせきで承認か差し戻しを押し、下流で止まれば直す
+# モジュールを選ぶ。Auto では、走行（provision/bin/swa の work）がせきに着くたびに
+# `auto advance` を呼び、人の代わりに次の走行を決める。関門は人のときと同じ
+# コマンドが確かめるので、Auto が外すのは人の判断だけだ。最終確認は人に残す。
+#
+# Auto/Manual は段に刻まず、人の受け渡し口の HUMAN_AUTO に置く。走行の途中で
+# 切り替えるので、走っている側が書いてコミットする stage.json と取り合わない。
+# 繰り返した回数は台帳から数える。台帳は追記専用で、作業ツリーを戻しても残る。
+
+
+def read_auto() -> str:
+    """いまの Auto/Manual。置かれていないか読めなければ manual。"""
+    try:
+        value = json.loads(HUMAN_AUTO.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "manual"
+    mode = value.get("mode") if isinstance(value, dict) else None
+    return mode if mode in AUTO_MODES else "manual"
+
+
+def write_auto(mode: str) -> None:
+    """HUMAN_AUTO を置き換える。保守ユーザーの `swa now` が読むので、誰でも読める。"""
+    if mode not in AUTO_MODES:
+        raise ValueError(f"not one of {AUTO_MODES}: {mode!r}")
+    HUMAN_AUTO.parent.mkdir(parents=True, exist_ok=True)
+    temporary = HUMAN_AUTO.with_name(HUMAN_AUTO.name + ".tmp")
+    temporary.write_text(json.dumps({"mode": mode, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")},
+                                    ensure_ascii=False) + "\n", encoding="utf-8")
+    temporary.chmod(0o644)
+    os.replace(temporary, HUMAN_AUTO)
+
+
+def ledger_records(path: Path | None = None) -> list[dict]:
+    """台帳の記録を古い順に。読めない行は飛ばす。"""
+    path = LEDGER if path is None else path
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def auto_counts(records: list[dict]) -> dict:
+    """Auto が繰り返した回数。人の手が入ると、どちらも数え直す。
+
+    書き直しは、段が進むか中段に戻るたびにも数え直す。新しい詳細設計への
+    クリティックの指摘は、前の設計への指摘とは別のものだからだ。
+    reopen は止まったモジュールごとに数え、人の手が入るまで数え直さない。
+    """
+    redrafts, reopens = 0, {}
+    for record in records:
+        event = record.get("event")
+        if record.get("by") == "human":
+            redrafts, reopens = 0, {}
+        if event in ("BASIC_APPROVE", "MODULES_APPROVE", "SENT_BACK"):
+            redrafts = 0
+        if event == "AUTO_REDRAFT":
+            redrafts += 1
+        elif event == "AUTO_REOPEN" and record.get("step"):
+            reopens[record["step"]] = reopens.get(record["step"], 0) + 1
+    return {"redrafts": redrafts, "reopens": reopens}
+
+
+def auto_state(records: list[dict]) -> dict:
+    """ダッシュボードに出す Auto/Manual と、繰り返した回数と上限。"""
+    return {"mode": read_auto(), **auto_counts(records), "limits": dict(AUTO_LIMITS)}
+
+
+def write_auto_comment(text: str) -> None:
+    """Auto が書き直しのために渡すコメントを、人の差し戻しと同じ置き場に書く。
+
+    次のプランナーの呼び出しが読み、受け入れたら消す（human_comment）。
+    """
+    HUMAN_COMMENT.parent.mkdir(parents=True, exist_ok=True)
+    temporary = HUMAN_COMMENT.with_name(HUMAN_COMMENT.name + ".tmp")
+    temporary.write_text(text.strip() + "\n", encoding="utf-8")
+    temporary.chmod(0o644)
+    os.replace(temporary, HUMAN_COMMENT)
+
+
+def last_failure(records: list[dict]) -> dict | None:
+    """下流で最後に止まったモジュールの記録。"""
+    for record in reversed(records):
+        if record.get("event") == "FAILED" and record.get("step"):
+            return record
+    return None
+
+
+def current_findings(digest: str) -> list[dict]:
+    """いまの詳細設計へのクリティックの指摘。別の設計への指摘なら空。"""
+    try:
+        value = json.loads(CRITIQUE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(value, dict) or value.get("digest") != digest:
+        return []
+    return [f for f in value.get("findings") or [] if isinstance(f, dict)]
+
+
+def auto_stop(reason: str, **fields) -> int:
+    ledger("AUTO_STOP", reason=reason, **fields)
+    print(f"Auto stopped: {reason}", file=sys.stderr)
+    print("stop")
+    return 0
+
+
+def cmd_auto_advance() -> int:
+    """Auto のせきを1つ通す準備をし、次に流す走行の名前を最後の行に出す。
+
+    出す名前は work の走行の名前と同じ。
+      manual            Manual なので、人を待つ
+      stop              Auto でも人に渡す。理由は台帳の AUTO_STOP
+      approve-basic     基本設計を承認する
+      critique          いまの詳細設計をクリティックがまだ読んでいない
+      redraft-modules   指摘か止まった理由をコメントに置いた。詳細設計を書き直させる
+      approve-modules   詳細設計を承認する
+      continue          下流の残りを流す
+    """
+    if read_auto() != "auto":
+        print("manual")
+        return 0
+    stage = read_stage()
+    now = stage.get("stage")
+    records = ledger_records()
+    counts = auto_counts(records)
+
+    if now == "upstream":
+        if not read_texts(DOCS_BASIC, ".md"):
+            return auto_stop("there is no basic design to approve")
+        print("approve-basic")
+        return 0
+
+    if now == "midstream" and stage.get("open") == []:
+        failed = last_failure(records)
+        if failed is None:
+            return auto_stop("a module failed downstream, but the ledger does not say which")
+        step = failed["step"]
+        done = counts["reopens"].get(step, 0)
+        if done >= AUTO_LIMITS["reopens"]:
+            return auto_stop(f"{step} failed again after {done} automatic reopen(s)", step=step)
+        modules = [m for m in failed.get("modules") or [] if isinstance(m, str)] or [step]
+        try:
+            failure = FAILURE.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            failure = f"{step} failed in {failed.get('phase')}: {failed.get('reason')}"
+        ledger("AUTO_REOPEN", step=step, modules=modules, count=done + 1)
+        refused = cmd_reopen(modules, by="auto")
+        if refused:
+            return refused
+        write_auto_comment("Auto: the module below failed downstream and was sent back "
+                           "without a human. Fix its design so that it can be built.\n\n"
+                           + failure)
+        print("redraft-modules")
+        return 0
+
+    if now == "midstream":
+        use_stage_language(stage)
+        modules, problems = current_design()
+        if problems:
+            return auto_stop("the module design does not pass its checks", problems=problems[:20])
+        digest = design_digest(modules)
+        if stage.get("critiqued") != digest:
+            print("critique")
+            return 0
+        findings = current_findings(digest)
+        if findings and counts["redrafts"] < AUTO_LIMITS["redrafts"]:
+            ledger("AUTO_REDRAFT", count=counts["redrafts"] + 1, findings=len(findings))
+            write_auto_comment("Auto: the critic read the module design and found the "
+                               "points below. Rewrite the design to address them.\n\n"
+                               + render_findings({"modules": findings}))
+            print("redraft-modules")
+            return 0
+        if findings:
+            ledger("AUTO_FINDINGS_LEFT", count=len(findings),
+                   titles=[str(f.get("title", ""))[:200] for f in findings])
+        print("approve-modules")
+        return 0
+
+    if now == "downstream":
+        print("continue")
+        return 0
+    # 最終確認は人に残す。始まっていなければ、通すせきが無い。
+    print("stop")
+    return 0
+
+
+def cmd_auto_set(mode: str) -> int:
+    """Auto/Manual を切り替える。走っている走行は、次のせきで読み直す。"""
+    if read_auto() == mode and HUMAN_AUTO.exists():
+        print(f"already {mode}")
+        return 0
+    write_auto(mode)
+    ledger("AUTO_MODE", mode=mode)
+    print(f"now {mode}")
+    return 0
+
+
+def cmd_auto_show() -> int:
+    print(json.dumps(auto_state(ledger_records()), ensure_ascii=False))
     return 0
 
 
@@ -5126,6 +7112,8 @@ def existing_declarations() -> dict[str, list[str]]:
                 lines = python_declarations(shown.stdout, modules[0])
         elif LANGUAGE["name"] == "csharp":
             lines = csharp_declarations(shown.stdout, path)
+        elif LANGUAGE["name"] == "rust":
+            lines = rust_declarations(shown.stdout, path)
         if lines:
             by_file[path] = lines
     return by_file
@@ -5142,6 +7130,9 @@ TEST_NAMES = {
         r"(?:\s*\[[^\]]*\])*\s*(?:(?:public|private|internal|protected|static|async)\s+)*"
         r"[\w<>\[\],.]+\s+(\w+)\s*\("),
     "cpp": re.compile(r"\b(?:TEST|TEST_F|TEST_P)\s*\(\s*\w+\s*,\s*(\w+)\s*\)"),
+    # `#[test] fn name` と、QEMU のテストの `("name", name)` の組。
+    "rust": re.compile(r"#\[test\][\s\S]{0,200}?\bfn\s+([A-Za-z_]\w*)\s*\("
+                       r"|\(\s*\"([A-Za-z_]\w*)\"\s*,\s*[A-Za-z_][\w:]*\s*\)"),
 }
 
 
@@ -5215,6 +7206,41 @@ A design that changes behaviour one of these tests checks cannot go green while
 that test stands. Say so in the basic design, so the person can remove or
 change the test before the modules are built.
 """
+
+
+def encoding_problem() -> str | None:
+    """既存のモードで、柵の中に UTF-8 で読めないソースがあれば断る文。無ければ None。
+
+    ランナーは git の出力もファイルも UTF-8 で読み、読めなければ途中で落ちる。
+    DXライブラリの既存のプロジェクトは Shift_JIS のことが多い。設計を書かせる前に
+    ファイルを挙げて止める。
+    """
+    if not existing_mode():
+        return None
+    suffixes = set(LANGUAGE["module_suffixes"]) | set(LANGUAGE["test_suffixes"])
+    try:
+        listing = run(["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--",
+                       LAYOUT["src"], LAYOUT["tests"]])
+    except OSError:
+        return None
+    if listing.returncode != 0:
+        return None
+    unreadable = []
+    for path in listing.stdout.split("\0"):
+        if Path(path).suffix not in suffixes:
+            continue
+        shown = subprocess.run(["git", "show", f"HEAD:{path}"], cwd=str(PROJECT),
+                               capture_output=True)
+        try:
+            shown.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            unreadable.append(path)
+    if not unreadable:
+        return None
+    more = f" and {len(unreadable) - 10} more" if len(unreadable) > 10 else ""
+    return (f"refusing: these source files are not UTF-8: {', '.join(unreadable[:10])}{more}; "
+            f"the runner and the agents read source as UTF-8. Convert them to UTF-8 (with a "
+            f"BOM if the IDE needs one), commit, and run again")
 
 
 def head_sources(paths: list[str]) -> dict[str, str]:
@@ -6225,6 +8251,12 @@ def test_runner_version() -> str:
             return tool_version(LANGUAGE["test_runner"], DOTNET_BUILD)
         except OSError:
             pass
+    if LANGUAGE["name"] == "rust":
+        try:
+            proc = run([str(CARGO), "nextest", "--version"], env=rust_env())
+            return (proc.stdout + proc.stderr).strip().splitlines()[0]
+        except (OSError, IndexError):
+            return "(not installed)"
     return tool_version(LANGUAGE["test_runner"])
 
 
@@ -6321,7 +8353,7 @@ every attempt on it.
 def unity_facts() -> tuple[str, str]:
     """Unity に持ち込む計画に伝える、UI とエンジンについての事実。(1行の要約, 段落)。
 
-    Unity の参照があるとき（loop-unity-refs）の中身は、thm で probe-unity が測った
+    Unity の参照があるとき（swa-unity-refs）の中身は、thm で probe-unity が測った
     結果だ。エンジン本体の無い .NET 8 では、C# だけで書かれた計算は動き、エンジンの
     ネイティブに降りるものは SecurityException で落ちる。MonoBehaviour を new する
     ことすらできない。そのテストは赤ではなく壊れた呼び出しになり、R5 が拒む。
@@ -6419,7 +8451,7 @@ goal may name a type here without spelling out its members.
 
 
 # DXライブラリの主な関数。画面、入力、音を扱う薄いファイルを書くのに足りるところまでに
-# 絞る。プランナーが詳細設計に写してソルバーに渡す。人が `loop refs dxlib` で
+# 絞る。プランナーが詳細設計に写してソルバーに渡す。人が `swa refs dxlib` で
 # DxLib.h を送っていれば、ソルバーはほかの関数をそこから引く（library_refs_section）。
 DXLIB_SHEET = """DXLib (DX Library) in brief. Every call returns -1 on failure unless noted.
 TRUE and FALSE are ints.
@@ -6519,7 +8551,7 @@ hand. Name every new module in the basic design so the person can.
                  "there, so a goal may name one that the summary above leaves out.\n"
                  if refs else
                  "\nDxLib.h itself is not here. Use only the functions above; the person "
-                 "can send the header with `loop refs dxlib <DxLib.h>`.\n")
+                 "can send the header with `swa refs dxlib <DxLib.h>`.\n")
     return summary, text
 
 
@@ -6591,33 +8623,40 @@ write a criterion about the text of index.html.
         existing = [csharp_short_declaration(line) for line in existing]
     existing_text = ""
     if existing:
-        existing_text = layout_text("""
-# What the code already declares
-
-The repository already has code under {SRC}/. These are its public
-declarations, read from the last commit. They exist before the first module is
-built.
-
-A module that uses one of these writes a requires line for it, with `from`
-naming its file under {SRC}/ without the extension. A module of this design
+        # 既存のモードでは、既存のファイルは変更だけが触る。新規のモードでは、
+        # 同じパスのモジュールが書き直す。
+        unit = "module or change" if existing_mode() else "module"
+        touched = ("""A file listed here
+is only ever touched by a change, never rewritten by a module.""" if existing_mode() else
+                   """A module of this design
 whose path is that file rewrites it: its stub replaces only the names it
 provides, and every other declaration in the file keeps its real, working code
 while the tests first run. So a criterion that is already true because of code
 the module does not change passes against the stub, and RED_GATE stops the
-module (R4). Write each criterion so that it calls a name the module provides.
+module (R4). Write each criterion so that it calls a name the module provides.""")
+        existing_text = layout_text(f"""
+# What the code already declares
+
+The repository already has code under {{SRC}}/. These are its public
+declarations, read from the last commit. They exist before the first module is
+built.
+
+A {unit} that uses one of these writes a requires line for it, with
+`from` naming its file under {{SRC}}/ without the extension. {touched}
 
 Do not write criteria to show that the rest still works. The tests already in
-the repository run on every module, and a module that breaks one of them is not
+the repository run on every {unit}, and one that breaks any of them is not
 green. That is how unchanged behaviour is kept.
 
 """)
-        if shortened:
-            existing_text += """Members are shown without their parameter and return types:
+    if existing and shortened:
+        existing_text += """Members are shown without their parameter and return types:
 `static Board.Score(board)` is a static method that takes one argument. The
 runner matches requires lines against these by name, and hands the solver the
 full signature from the code.
 
 """
+    if existing:
         existing_text += "\n".join(f"    {line}" for line in existing) + "\n"
     existing_text += existing_tests_text()
 
@@ -6634,6 +8673,14 @@ full signature from the code.
         wiring_heading = ("The CMake project the runner writes and builds before every test "
                           "run (outside the repository; no module writes it):")
         wiring_text = cpp_cmake_lists()
+    elif LANGUAGE["name"] == "rust":
+        manifest = rust_crate_dir() / "Cargo.toml"
+        wiring_heading = (f"{manifest.relative_to(PROJECT).as_posix()}, which the runner writes "
+                          f"from the basic design's crates (no module writes it). The runner "
+                          f"also writes every `mod` line in {LAYOUT['src']}/lib.rs and the "
+                          f"folders' mod.rs:")
+        wiring_text = (manifest.read_text(encoding="utf-8") if manifest.exists()
+                       else rust_manifest(rust_design_crates(read_texts(DOCS_BASIC, ".md"))[0]))
     else:
         wiring_heading = ("The test project the runner writes and builds (outside the "
                           "repository; no module writes it):")
@@ -6811,8 +8858,6 @@ def render_findings(by_mode: dict[str, list[dict]]) -> str:
             evidence = str(finding.get("evidence", "")).strip()
             unseen = finding.get("machine_would_notice") is False
             lines.append(f"{n}. {title}")
-            if finding.get("rewritten"):
-                lines.append("   REWRITTEN BY THE HUMAN")
             if unseen:
                 lines.append("   NO GATE WOULD CATCH THIS")
             if evidence:
@@ -6821,12 +8866,8 @@ def render_findings(by_mode: dict[str, list[dict]]) -> str:
     return "\n".join(lines)
 
 
-def text_sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def plain_findings(by_mode: dict[str, list[dict]]) -> dict[str, list[dict]]:
-    """人に見せて書き換えさせる形。クリティックの書いた余計なキーは落とす。"""
+    """人に見せる形。クリティックの書いた余計なキーは落とす。"""
     return {mode: [{"title": str(f.get("title", "")).strip(),
                     "evidence": str(f.get("evidence", "")).strip(),
                     "machine_would_notice": f.get("machine_would_notice")}
@@ -6834,19 +8875,17 @@ def plain_findings(by_mode: dict[str, list[dict]]) -> dict[str, list[dict]]:
             for mode, findings in by_mode.items()}
 
 
-def write_critique_for_human(round_no: int, by_mode: dict[str, list[dict]],
-                             waiting: bool) -> None:
-    """人が読んで直す写しを書く。waiting なら、人が直してよい。
+def write_critique_for_human(by_mode: dict[str, list[dict]]) -> None:
+    """人が読む写しを書く。
 
     一時ファイルから置き換える。human/in は sticky だが、ランナーはディレクトリの
-    所有者なので、保守ユーザーが作り直したファイルでも置き換えられる。
+    所有者なので、保守ユーザーが作ったファイルでも置き換えられる。
     """
-    value = {"round": round_no, "waiting": waiting,
-             "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "modes": by_mode}
+    value = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "modes": by_mode}
     temporary = CRITIQUE_FOR_HUMAN.with_name(CRITIQUE_FOR_HUMAN.name + ".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n",
                          encoding="utf-8")
-    temporary.chmod(0o660)
+    temporary.chmod(0o640)
     os.replace(temporary, CRITIQUE_FOR_HUMAN)
 
 
@@ -6949,7 +8988,7 @@ def publish(what: str) -> None:
         print("  " + line.replace("\n", "\n  "), file=sys.stderr)
 
 
-def complete_green(step_id: str, goal: str, attempts: int, design: str = "") -> None:
+def complete_green(step_id: str, attempts: int, design: str = "") -> None:
     """GREEN の証拠を、それが述べるコードと一緒にコミットする。
 
     台帳の事実は、その結果を記録する実装と同じコミットに入れる。GREEN を
@@ -7043,7 +9082,8 @@ def own_test_keys(step: dict) -> set[str]:
     return {Path(p).with_suffix("").as_posix().replace("/", ".")
             for p in step["files_test"]} | set(step["files_test"]) \
         | set(csharp_test_classes(step["files_test"])) \
-        | set(cpp_test_suites(step["files_test"]))
+        | set(cpp_test_suites(step["files_test"])) \
+        | set(rust_test_binaries(step["files_test"]))
 
 
 def run_step(step_id: str) -> int:
@@ -7051,6 +9091,7 @@ def run_step(step_id: str) -> int:
     NOW["step"], NOW["attempt"] = step_id, None
     tasks = json.loads(TASKS.read_text(encoding="utf-8"))
     load_settings({**tasks, **read_settings()})
+    RUN["mode"] = tasks.get("mode") or "new"
 
     step, context = load_plan(step_id)
     ledger("PLAN_LOAD", step=step_id, files_write=step["files_write"], files_test=step["files_test"])
@@ -7104,12 +9145,21 @@ def run_step(step_id: str) -> int:
             # 既存のファイルは、provides の名前だけを差し替える。丸ごと書き直すと、
             # ステップに関係の無い関数まで消える。
             originals = head_sources(step["files_write"])
-            written = generate_stub(step, dep_contract_lines(step), originals)
+            change = step.get("unit") == "change"
             said = ""
+            if change and not step["contracts"]["provides"]:
+                # 署名の変わらない変更にスタブは無い。テストは今のコードに対して
+                # 落ちる。変える振る舞いが、まだ無いからだ。
+                written = {}
+                ledger("STUB", step=step_id, ok=True, by="none",
+                       note="a change that keeps every signature runs red against the "
+                            "code as it is")
+            else:
+                written = generate_stub(step, dep_contract_lines(step), originals)
             if written is None:
                 said = call_solver("STUB", brief_stub(step, sorted(originals)))
                 ledger("STUB", step=step_id, ok=True, by="solver")
-            else:
+            elif written:
                 for rel, text in written.items():
                     path = PROJECT / rel
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -7117,7 +9167,9 @@ def run_step(step_id: str) -> int:
                 ledger("STUB", step=step_id, ok=True, by="runner",
                        files=sorted(written))
             assert_touched("STUB", step["files_test"] + step["files_write"])
-            assert_written("STUB", step["files_write"], said)
+            # 変更が触るファイルは、HEAD にあるものだけが必ずある。C++ の対の片方は
+            # 無いこともある。
+            assert_written("STUB", sorted(originals) if change else step["files_write"], said)
             changed = stub_kept_the_rest(step, originals)
             if changed:
                 raise Halt("STUB",
@@ -7181,8 +9233,9 @@ def run_step(step_id: str) -> int:
         if red.passed_names:                                               # R4
             raise Halt(
                 "RED_GATE",
-                "R4: some tests already pass against the stub, so they never "
-                "demonstrated the behaviour they claim to check",
+                f"R4: some tests already pass against "
+                f"{'the code as it is' if change else 'the stub'}, so they never "
+                f"demonstrated the behaviour they claim to check",
                 "passing: " + ", ".join(red.passed_names))
         bad = sorted({k for k in red.failure_kinds if not LANGUAGE["red_kinds"].match(k)})
         if bad:                                                            # R5
@@ -7326,7 +9379,7 @@ def run_step(step_id: str) -> int:
         (contracts_dir / f"{safe_id(step_id)}.json").write_text(
             json.dumps(step["contracts"], ensure_ascii=False, indent=2), encoding="utf-8")
 
-        complete_green(step_id, step["goal"], attempt, step.get("design", ""))
+        complete_green(step_id, attempt, step.get("design", ""))
         print(f"\nmodule {step_id}: GREEN in {attempt} attempt(s)")
         return 0
 
@@ -7347,6 +9400,7 @@ def run_step(step_id: str) -> int:
 # 「迷ったら訊く」は訊く頻度をモデルに委ね、習慣ですべてを承認するところで終わる。
 BUDGET_SPENT = "the wall-clock budget is spent"
 INFRA_REFUSED = "the sandbox refused a write"
+TOOLCHAIN_FAILED = "the toolchain failed"
 
 
 def cmd_run_all(budget_minutes: int = 0) -> int:
@@ -7368,6 +9422,9 @@ def cmd_run_all(budget_minutes: int = 0) -> int:
 
     tasks = json.loads(TASKS.read_text(encoding="utf-8"))
     load_settings({**tasks, **read_settings()})
+    refused = unity_problem()
+    if refused:
+        return refuse(refused)
     ledger("RUN_ALL_START", budget_minutes=budget_minutes or "none")
 
     while True:
@@ -7389,6 +9446,9 @@ def cmd_run_all(budget_minutes: int = 0) -> int:
         except InfraBroken as broken:
             print(f"INFRA [{broken.phase}] {broken.evidence}", file=sys.stderr)
             return stop(f"{INFRA_REFUSED} in {step_id}; the design was not sent back", 6)
+        except ToolchainBroken as broken:
+            print(f"TOOLCHAIN [{broken.phase}] {broken.evidence}", file=sys.stderr)
+            return stop(f"{TOOLCHAIN_FAILED} in {step_id}; the design was not sent back", 7)
         return stop(f"{step_id} failed and is back in the midstream; read {FAILURE}", 2)
 
 
@@ -7479,7 +9539,7 @@ def main() -> int:
     # 走行の systemd-run も dash の sudo も umask を 022 にし、git が作り直した
     # src/Managers が 2755 になって、ソルバーの Write がすべて EACCES で落ちた。
     os.umask(0o002)
-    parser = argparse.ArgumentParser(description="loop runner v1")
+    parser = argparse.ArgumentParser(description="swa runner v1")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # 上流。仕様書を取り込み、基本設計を書かせ、人が承認する。
@@ -7500,20 +9560,41 @@ def main() -> int:
                                            for name in names}),
                            help="where the code is taken to (unity, dxlib, ...); it must "
                                 "belong to --language (default: the language's own)")
-    basic_sub.add_parser("approve", help="approve the basic design and move to the midstream")
+    draft_cmd.add_argument("--mode", default=None, choices=MODES,
+                           help="new: build new code; existing: change the code already in "
+                                "the repository. Required the first time, and fixed after that")
+    by_help = "who passes this gate: human (default), or auto when Auto passes it"
+    basic_sub.add_parser("approve", help="approve the basic design and move to the midstream"
+                         ).add_argument("--by", default="human", choices=BY, help=by_help)
 
     # 中段。詳細設計を書かせ、クリティックに1回読ませ、人が承認する。
     modules_cmd = sub.add_parser("modules", help="the module design (midstream)")
     modules_sub = modules_cmd.add_subparsers(dest="sub_cmd", required=True)
     modules_sub.add_parser(
         "draft", help="have the planner write docs/modules/ and ac/, check the "
-                      "interfaces, and have the critic read the design once")
+                      "interfaces, and have the critic read the design once"
+    ).add_argument("--by", default="human", choices=BY, help=by_help)
     modules_sub.add_parser("critique", help="have the critic read the current design once")
-    modules_sub.add_parser("approve", help="approve the module design and move downstream")
+    modules_sub.add_parser("approve", help="approve the module design and move downstream"
+                           ).add_argument("--by", default="human", choices=BY, help=by_help)
     reopen_cmd = sub.add_parser(
         "reopen", help="send modules back to the midstream; only their design may change")
     reopen_cmd.add_argument("modules", nargs="+", metavar="MODULE",
                             help="the module, as its path under src without the extension")
+    reopen_cmd.add_argument("--by", default="human", choices=BY, help=by_help)
+    # Auto/Manual。段とは別に、人がいつでも切り替える。
+    auto_cmd = sub.add_parser("auto", help="Auto/Manual: whether the gates wait for a human")
+    auto_sub = auto_cmd.add_subparsers(dest="sub_cmd", required=True)
+    auto_sub.add_parser("set", help=f"switch Auto/Manual; written to {HUMAN_AUTO}"
+                        ).add_argument("mode", choices=AUTO_MODES)
+    auto_sub.add_parser("show", help="print Auto/Manual and how often Auto has repeated, as JSON")
+    auto_sub.add_parser("advance", help="at a gate: prepare what Auto does next and print "
+                                        "the name of the run to go on with as the last line")
+    crates_cmd = sub.add_parser("crates", help="Rust: the crates the basic design names")
+    crates_sub = crates_cmd.add_subparsers(dest="sub_cmd", required=True)
+    crates_sub.add_parser("fetch", help="write them into Cargo.toml, have root fetch them with "
+                                        "cargo vendor, and commit Cargo.lock; nothing for "
+                                        "other languages")
     sub.add_parser("check", help="check the design on disk without calling anyone")
     sub.add_parser("status", help="print the stage and the state of every module")
 
@@ -7545,23 +9626,33 @@ def main() -> int:
     NOW["command"] = " ".join(v for v in (args.cmd, getattr(args, "sub_cmd", None),
                                           "--all" if getattr(args, "all", False) else None)
                               if v)
-    atexit.register(report_now, None)
+    # Auto/Manual の切り替えは走行の途中にも来る。走っている側のいまの作業を消さない。
+    if not (args.cmd == "auto" and args.sub_cmd in ("set", "show")):
+        atexit.register(report_now, None)
 
     try:
         if args.cmd == "spec":
             return cmd_spec_import()
         if args.cmd == "basic":
             if args.sub_cmd == "draft":
-                return cmd_basic_draft(args.language, args.framework)
-            return cmd_basic_approve()
+                return cmd_basic_draft(args.language, args.framework, args.mode)
+            return cmd_basic_approve(args.by)
         if args.cmd == "modules":
             if args.sub_cmd == "draft":
-                return cmd_modules_draft()
+                return cmd_modules_draft(args.by)
             if args.sub_cmd == "critique":
                 return cmd_modules_critique()
-            return cmd_modules_approve()
+            return cmd_modules_approve(args.by)
         if args.cmd == "reopen":
-            return cmd_reopen(args.modules)
+            return cmd_reopen(args.modules, args.by)
+        if args.cmd == "auto":
+            if args.sub_cmd == "set":
+                return cmd_auto_set(args.mode)
+            if args.sub_cmd == "show":
+                return cmd_auto_show()
+            return cmd_auto_advance()
+        if args.cmd == "crates":
+            return cmd_crates_fetch()
         if args.cmd == "check":
             return cmd_check()
         if args.cmd == "status":
@@ -7599,6 +9690,12 @@ def main() -> int:
               f"Fix the modes, then run `reset <module>` and the same command again.",
               file=sys.stderr)
         return 6
+    except ToolchainBroken as broken:
+        print(f"TOOLCHAIN [{broken.phase}] the toolchain failed before any test ran. The "
+              f"design was not sent back.\n{broken.evidence}\n"
+              f"Fix the sandbox (the feed, the references), then run `reset <module>` and "
+              f"the same command again.", file=sys.stderr)
+        return 7
     except FileNotFoundError as missing:
         # ほぼ必ず、下流の計画がまだ無い。トレースバックを出さず、そう言う。
         print(f"missing: {missing.filename}", file=sys.stderr)

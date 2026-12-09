@@ -1,16 +1,19 @@
 """既存リポジトリのブランチを、箱の新しいプロジェクトとして取り込む。
 
-ダッシュボードの「取り込み」タブと `host\\loop-import.cmd` の両方がこれを使う。手順の
+ダッシュボードの「取り込み」タブと `host\\swa-import.cmd` の両方がこれを使う。手順の
 実装を1つにしておけば、片方だけ直してずれることが無い。
 
     1. <url> を WORKROOT\\<project> にクローンする。もうあれば使い回す
     2. <branch> に切り替える。どこにも無ければ <base> から作る
-    3. 箱で loop project init <project> --branch <branch>
-    4. loop-runner で <branch> を箱の bare に push する
-    5. 箱で loop project use <project>。切り替えが終わるまで待つ
+    3. 箱で swa project init <project> --branch <branch>
+    4. swa-runner で <branch> を箱の bare に push する
+    5. 箱で swa project use <project>。切り替えが終わるまで待つ
+
+Issue の番号を渡すと、1 の前にその Issue が開いていることを確かめ、2 で番号を
+`branch.<branch>.swaIssue` に記録する。PR の本文の Closes に使う。
 
 GitHub とやり取りするのはホストだけだ。箱は push でブランチを受け取り、GitHub の
-資格情報を持たない。3 と 5 は `loop dash` を通すので、パスワードを訊かれない。
+資格情報を持たない。3 と 5 は `swa dash` を通すので、パスワードを訊かれない。
 
 HTTP から来た値は git の引数になる。だから形をここで確かめ、`shell=False` の
 引数配列で渡し、URL の前には `--` を置く。オプションとしては読ませない。
@@ -22,26 +25,28 @@ import argparse
 import re
 import subprocess
 import sys
-import threading
 import time
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 try:
+    from .issue import ISSUE_KEY, Issues, issue_number
+    from .job import BackgroundJob
     from .live import Live
 except ImportError:  # 直接実行したとき: python host/dashboard/importer.py
+    from issue import ISSUE_KEY, Issues, issue_number
+    from job import BackgroundJob
     from live import Live
 
 WORKROOT = Path(r"C:\dev\roop-engin\projects")
-PUSH_HOST = "loop-runner"
+PUSH_HOST = "swa-runner"
 TAIL_LINES = 60
 # 切り替えの待ち。初めてのプロジェクトはプロビジョニングで数分かかる。
 SWITCH_POLL_SECONDS = 3.0
 SWITCH_LIMIT_SECONDS = 30 * 60
 
-# 箱の loop_dash.py と同じ規則。箱でも確かめるが、クローンする前に断る。
+# 箱の swa_dash.py と同じ規則。箱でも確かめるが、クローンする前に断る。unity.py も使う。
 PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 FENCE = re.compile(r"[A-Za-z0-9._/-]{0,200}")
@@ -63,6 +68,7 @@ class Request:
     base: str = ""
     src: str = ""
     tests: str = ""
+    issue: str = ""
 
 
 def check(value: dict[str, Any]) -> Request:
@@ -74,7 +80,7 @@ def check(value: dict[str, Any]) -> Request:
         return item.strip()
 
     request = Request(text("project"), text("url"), text("branch"), text("base"),
-                      text("src"), text("tests"))
+                      text("src"), text("tests"), text("issue"))
     if not PROJECT.fullmatch(request.project) or request.project == "CURRENT":
         raise ValueError(f"not a project name: {request.project!r} "
                          "(lower-case letters, digits, '.', '_', '-')")
@@ -88,21 +94,50 @@ def check(value: dict[str, Any]) -> Request:
     for key in ("src", "tests"):
         if not FENCE.fullmatch(getattr(request, key)):
             raise ValueError(f"{key} may use only letters, digits, '.', '_', '-' and '/'")
+    if request.issue:
+        issue_number(request.issue)
     return request
+
+
+def unity_fence_check(dest: Path, request: Request) -> None:
+    """Unity のプロジェクトなら、柵が Assets/ の下にあるか確かめる。無ければ ImportFailed。
+
+    柵を省くと既定の src と tests になり、Unity のコードはすべて柵の外に出る。
+    走行は詳細設計まで進んでから、既存のファイルを1つも触れずに止まる。
+    """
+    if not (dest / "ProjectSettings" / "ProjectVersion.txt").is_file():
+        return
+    outside = [f"--{key} {getattr(request, key) or '(default)'}" for key in ("src", "tests")
+               if not getattr(request, key).startswith("Assets/")]
+    if outside:
+        raise ImportFailed(
+            f"{request.project} is a Unity project, and its write fences must be under "
+            f"Assets/ ({', '.join(outside)}). Pass them, e.g. --src Assets/Source --tests "
+            f"Assets/Tests/Editor/Swa. Nothing was created on the sandbox.")
 
 
 class Importer:
     def __init__(self, live: Live, workroot: Path = WORKROOT, push_host: str = PUSH_HOST,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, issues: Issues | None = None):
         self.live = live
         self.workroot = workroot
         self.push_host = push_host
         self.sleep = sleep
+        self.issues = issues or Issues()
 
     def run(self, request: Request, say: Callable[[str], None]) -> None:
         """5つの手順を順に流す。失敗した手順で ImportFailed を投げ、次に打つものを添える。"""
         dest = self.workroot / request.project
         target = self.push_target(request.project)
+
+        # 閉じた Issue なら、クローンも箱のプロジェクトも作らずに断る。
+        if request.issue:
+            say(f"[0/5] Reading issue #{request.issue} ...")
+            try:
+                issue = self.issues.read(request.url, request.issue)
+            except ValueError as error:
+                raise ImportFailed(f"{error}. Nothing was imported.")
+            say(f"      #{issue['number']} {issue['title']}")
 
         if (dest / ".git").exists():
             self._reuse(dest, request.url, say)
@@ -114,13 +149,16 @@ class Importer:
             self._git(None, "clone", "--quiet", "--", request.url, str(dest))
 
         self._pick_branch(dest, request, say)
+        if request.issue:
+            self._git(dest, "config", ISSUE_KEY.format(request.branch), request.issue)
+        unity_fence_check(dest, request)
 
         say(f"[3/5] Creating project {request.project} on the sandbox ...")
         try:
             message = self.live.init_project(request.project, request.branch,
                                              request.src, request.tests)
         except ValueError as error:
-            raise ImportFailed(f"loop project init failed. Nothing was pushed. {error}")
+            raise ImportFailed(f"swa project init failed. Nothing was pushed. {error}")
         for line in message.splitlines():
             say("      " + line)
 
@@ -131,21 +169,21 @@ class Importer:
             raise ImportFailed(
                 f"{error}\nThe empty project is left on the sandbox. After fixing the cause:\n"
                 f"  git -C \"{dest}\" push {target} {request.branch}\n"
-                f"  then switch to {request.project} on the dashboard (or: loop project use "
+                f"  then switch to {request.project} on the dashboard (or: swa project use "
                 f"{request.project})")
 
         say(f"[5/5] Switching the sandbox to {request.project} ...")
         try:
             say("      " + self.live.use_project(request.project))
         except ValueError as error:
-            raise ImportFailed(f"loop project use failed. The branch is already on the "
+            raise ImportFailed(f"swa project use failed. The branch is already on the "
                                f"sandbox. {error}")
         self._wait_for_switch(request.project, say)
         say(f"OK. {request.project} is the current project. Host clone: {dest}")
 
     def push_target(self, project: str) -> str:
-        """箱のプロジェクトの bare。ホストは runner として loop-runner で push する。"""
-        return f"{self.push_host}:/srv/loop/projects/{project}/repo.git"
+        """箱のプロジェクトの bare。ホストは runner として swa-runner で push する。"""
+        return f"{self.push_host}:/srv/swa/projects/{project}/repo.git"
 
     def _reuse(self, dest: Path, url: str, say: Callable[[str], None]) -> None:
         # 同じ名前の別リポジトリのクローンなら、違う履歴を push してしまう。
@@ -170,7 +208,7 @@ class Importer:
             self._git(dest, "switch", "--quiet", branch)
             if not base:
                 say("      No base branch given. For pull requests from the dashboard, record it:")
-                say(f"        git -C \"{dest}\" config branch.{branch}.loopBase <base-branch>")
+                say(f"        git -C \"{dest}\" config branch.{branch}.swaBase <base-branch>")
                 return
         else:
             # 親を省くと origin の既定のブランチから作る。名前は下で記録するので、
@@ -184,10 +222,10 @@ class Importer:
             # --no-track: 新しいブランチが親ブランチへ push しないように。
             self._git(dest, "switch", "--quiet", "--no-track", "-c", branch, f"origin/{base}")
         # ダッシュボードは、承認した作業をこのブランチへの PR にして送る。
-        self._git(dest, "config", f"branch.{branch}.loopBase", base)
+        self._git(dest, "config", f"branch.{branch}.swaBase", base)
 
     def _wait_for_switch(self, project: str, say: Callable[[str], None]) -> None:
-        """箱の切り替えは一時ユニットで裏に回る。終わるまで `loop now` を見る。"""
+        """箱の切り替えは一時ユニットで裏に回る。終わるまで `swa now` を見る。"""
         waited = 0.0
         value: dict[str, Any] = {}
         while waited < SWITCH_LIMIT_SECONDS:
@@ -220,40 +258,24 @@ class Importer:
         return proc.stdout
 
 
-class ImportJob:
+class ImportJob(BackgroundJob):
     """ダッシュボードから取り込みを1つだけ裏のスレッドで流し、進みを返す。"""
 
     def __init__(self, importer: Importer):
+        super().__init__(TAIL_LINES)
         self.importer = importer
-        self._lock = threading.Lock()
-        self._running = False
         self._project: str | None = None
-        self._started: str | None = None
-        self._finished: str | None = None
         self._ok: bool | None = None
-        self._output: deque[str] = deque(maxlen=TAIL_LINES)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return {"running": self._running, "project": self._project,
-                    "started": self._started, "finished": self._finished, "ok": self._ok,
-                    "output": list(self._output)}
+            return {**self._state(), "project": self._project, "ok": self._ok}
 
     def start(self, value: dict[str, Any]) -> dict[str, Any]:
         request = check(value)
-        with self._lock:
-            if self._running:
-                raise ValueError("an import is already running")
-            self._running, self._project = True, request.project
-            self._started, self._finished, self._ok = _now(), None, None
-            self._output.clear()
-        self.thread = threading.Thread(target=self._run, args=(request,), daemon=True)
-        self.thread.start()
+        self._launch("an import is already running", self._run, request,
+                     project=request.project, ok=None)
         return self.status()
-
-    def _say(self, line: str) -> None:
-        with self._lock:
-            self._output.extend(line.splitlines() or [""])
 
     def _run(self, request: Request) -> None:
         ok = False
@@ -265,17 +287,12 @@ class ImportJob:
         except Exception as error:  # スレッドの外へは何も届かない。画面に残す
             self._say(f"ERROR: {type(error).__name__}: {error}")
         finally:
-            with self._lock:
-                self._running, self._finished, self._ok = False, _now(), ok
-
-
-def _now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            self._end(ok=ok)
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="loop-import",
+        prog="swa-import",
         description="put a branch of an existing repository on the sandbox as a new project")
     parser.add_argument("project")
     parser.add_argument("url")
@@ -283,16 +300,18 @@ def main(argv: list[str]) -> int:
     parser.add_argument("base", nargs="?", default="")
     parser.add_argument("--src", default="", help="write fence for code (default: src)")
     parser.add_argument("--tests", default="", help="write fence for tests (default: tests)")
+    parser.add_argument("--issue", default="",
+                        help="number of the open GitHub issue the branch resolves")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.json"))
     args = parser.parse_args(argv)
     try:
         request = check({key: getattr(args, key)
-                         for key in ("project", "url", "branch", "base", "src", "tests")})
+                         for key in ("project", "url", "branch", "base", "src", "tests", "issue")})
         Importer(Live(args.config)).run(request, lambda line: print(line, flush=True))
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
-    print("Next:  loop go <requirements>")
+    print("Next:  swa go <requirements>")
     return 0
 
 

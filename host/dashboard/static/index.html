@@ -21,6 +21,8 @@
       <div id="control-tabs" class="tabs" role="tablist">
         <button role="tab" data-tab="import-panel" aria-selected="false" class="local-only">取り込み</button>
         <button role="tab" data-tab="projects-panel" aria-selected="false">プロジェクト</button>
+        <button role="tab" data-tab="unity-panel" aria-selected="false" class="local-only">Unity</button>
+        <button role="tab" data-tab="rust-panel" aria-selected="false" class="local-only">Rust</button>
         <button role="tab" data-tab="models-panel" aria-selected="false">役のモデル</button>
         <button role="tab" data-tab="run" aria-selected="true">走行</button>
         <button role="tab" data-tab="pull-panel" aria-selected="false" class="local-only">ホストの写し</button>
@@ -29,37 +31,67 @@
         <article id="run" class="panel" role="tabpanel">
           <p id="run-state" class="why">読み込み中</p>
           <div id="start-form" class="form local-only">
-            <label><span>仕様書</span><input id="spec" type="file" accept=".md,.markdown,.txt"></label>
+            <label><span>仕様書のファイル（任意）</span><input id="spec" type="file" accept=".md,.markdown,.txt"></label>
+            <div id="issue-draft-row" class="actions" hidden><span id="issue-draft-state"></span><button id="issue-draft" class="quiet">Issue から下書き</button></div>
+            <label><span>仕様書</span><textarea id="spec-text" class="spec" placeholder="ファイルを選ぶと、ここに読み込む。直してから開始する"></textarea></label>
+            <div id="issue-comments" class="issue" hidden></div>
+            <label><span>モード</span><select id="mode"><option value="">選ぶ</option><option value="new">新規</option><option value="existing">既存</option></select></label>
+            <label><span>Auto / Manual</span><select id="approval"><option value="manual">Manual（せきごとに人が承認する）</option><option value="auto">Auto（せきを自動で通す）</option></select></label>
             <label><span>言語</span><select id="language"></select></label>
             <label><span>持ち込む先</span><select id="framework"></select></label>
-            <button id="start-run">開始（loop go）</button>
+            <button id="start-run">開始（swa go）</button>
           </div>
-          <div class="actions"><button id="continue-run" class="quiet">続ける（loop continue）</button><button id="stop-run" class="danger">停止（loop stop）</button></div>
+          <div class="actions"><span id="auto-state">Auto / Manual: —</span><button id="auto-toggle" class="quiet">切り替える（swa auto）</button></div>
+          <p class="why">Auto は基本設計と詳細設計のせきを人を待たずに通す。クリティックの指摘があれば詳細設計を2回まで書き直させ、残った指摘は台帳に残して進む。下流で止まったモジュールは2回まで中段に戻して書き直させ、3回目に止まったら人に渡す。最終確認は Auto でも人がする。走行の途中で切り替えると次のせきから効き、止まっているときに Auto にすると今のせきから続ける。</p>
+          <div class="actions"><button id="continue-run" class="quiet">続ける（swa continue）</button><button id="stop-run" class="danger">停止（swa stop）</button></div>
           <p class="why">途中で切れたモジュールは、続ける前に最後のコミットまで戻す。そのモジュールのコミットしていない作業は消える。</p>
-          <div class="actions"><select id="reset-step" aria-label="やり直すモジュール"></select><button id="reset-run" class="quiet">やり直す（loop raw reset）</button></div>
+          <div class="actions"><select id="reset-step" aria-label="やり直すモジュール"></select><button id="reset-run" class="quiet">やり直す（swa raw reset）</button></div>
         </article>
         <article id="projects-panel" class="panel" role="tabpanel" hidden>
           <div class="table-wrap flat"><table><thead><tr><th>名前</th><th>状態</th><th>ブランチ</th><th></th></tr></thead><tbody id="projects"></tbody></table></div>
           <div id="switch" hidden><p id="switch-state" class="why"></p><pre id="switch-log"></pre></div>
         </article>
+        <article id="unity-panel" class="panel" role="tabpanel" hidden>
+          <p class="why">Unity のプロジェクトがコンパイルに使う参照アセンブリを、今のプロジェクトの箱へ送る（swa-unity-refs と同じ）。パッケージか Unity の版を変えたら、Unity で開いてコンパイルを待ってから送り直す。</p>
+          <p id="unity-box" class="why">読み込み中</p>
+          <div class="form">
+            <label><span>Unity のプロジェクトのフォルダ</span><input id="unity-folder" placeholder="C:\Unity\&lt;プロジェクト&gt;。ProjectSettings のあるフォルダ"></label>
+          </div>
+          <div class="actions"><button id="unity-remember" class="quiet">覚える</button></div>
+          <p id="unity-host" class="why"></p>
+          <div class="actions"><span id="unity-state"></span><button id="unity-check" class="quiet">確かめる（-DryRun）</button><button id="unity-send">送る（swa-unity-refs）</button></div>
+          <pre id="unity-log" hidden></pre>
+        </article>
+        <article id="rust-panel" class="panel" role="tabpanel" hidden>
+          <p class="why">箱に入っている Rust のツールチェーン。新規のモードは stable（持ち込む先が kernel なら nightly）を使い、既存のモードはリポジトリの rust-toolchain.toml が名指す版を使う。箱に無い版のリポジトリは基本設計の前に止まるので、ここで版を足す。rustup が取りに行くので数分かかる。</p>
+          <p id="rust-state" class="why">読み込み中</p>
+          <div class="form"><label><span>足す版</span><input id="rust-version" placeholder="1.85.0 や nightly-2026-06-01"></label></div>
+          <div class="actions"><button id="rust-install">入れる（38-rust.sh toolchain）</button></div>
+          <pre id="rust-log" hidden></pre>
+        </article>
         <article id="models-panel" class="panel" role="tabpanel" hidden>
-          <p class="why">/etc/loop/&lt;役&gt;.env の LOOP_MODEL と LOOP_EFFORT。空ならアカウントの既定。保存すると次の呼び出しから効く。</p>
+          <p class="why">/etc/swa/&lt;役&gt;.env の SWA_MODEL と SWA_EFFORT。空ならアカウントの既定。3つ目の欄はプランナーとソルバーの SWA_SUBAGENT_MODEL で、空なら助手を使わない。保存すると次の呼び出しから効く。</p>
           <div id="models" class="stack"><p class="why">読み込み中</p></div>
           <datalist id="model-options"></datalist>
         </article>
         <article id="pull-panel" class="panel" role="tabpanel" hidden>
-          <p class="why">loop-pull で、ホストの写しを箱の先まで進める。最終確認と台帳の欄は写しを読む。</p>
-          <div class="actions"><span id="pull-state"></span><button id="pull">写しを更新（loop-pull）</button></div>
+          <p class="why">swa-pull で、ホストの写しを箱の先まで進める。最終確認と台帳の欄は写しを読む。</p>
+          <div class="actions"><span id="pull-state"></span><button id="pull">写しを更新（swa-pull）</button></div>
           <pre id="pull-log" hidden></pre>
-          <p class="why">下書きの PR は、写しで最後に緑になったモジュールまでを &lt;branch&gt;-draft から親ブランチへ出す（loop-pr と同じ）。先に写しを更新する。最終確認を承認すると、開いている下書きが正式な PR になる。</p>
-          <div class="actions"><span id="draft-state"></span><button id="draft-pr" class="quiet">下書きの PR を出す（loop-pr）</button></div>
+          <p class="why">下書きの PR は、写しで最後に緑になったモジュールまでを &lt;branch&gt;-draft から親ブランチへ出す（swa-pr と同じ）。先に写しを更新する。最終確認を承認すると、開いている下書きが正式な PR になる。</p>
+          <div class="actions"><span id="draft-state"></span><button id="draft-pr" class="quiet">下書きの PR を出す（swa-pr）</button></div>
           <div id="draft-result" class="live" hidden></div>
         </article>
         <article id="import-panel" class="panel" role="tabpanel" hidden>
-          <p class="why">既存リポジトリのブランチを、箱の新しいプロジェクトにする（loop-import と同じ）。ホストにクローンし、箱にプロジェクトを作ってブランチを push し、そこへ切り替える。</p>
+          <p class="why">既存リポジトリのブランチを、箱の新しいプロジェクトにする（swa-import と同じ）。ホストにクローンし、箱にプロジェクトを作ってブランチを push し、そこへ切り替える。Issue を付けると、番号をクローンに記録し、PR の本文に Closes を入れる。</p>
           <div class="form">
             <label><span>プロジェクト名</span><input id="import-project" placeholder="英小文字、数字、. _ -"></label>
             <label><span>リポジトリの URL</span><input id="import-url" placeholder="https://github.com/&lt;owner&gt;/&lt;repo&gt;.git"></label>
+            <div class="pair">
+              <label><span>Issue（任意）</span><input id="import-issue" inputmode="numeric" placeholder="番号だけ。開いている Issue"></label>
+              <div class="actions"><button id="import-read-issue" class="quiet">読む</button></div>
+            </div>
+            <div id="import-issue-view" class="issue" hidden></div>
             <label><span>作業用ブランチ</span><input id="import-branch" placeholder="無ければ親ブランチから作る"></label>
             <label><span>親ブランチ（任意）</span><input id="import-base" placeholder="省くと origin の既定のブランチ。PR の送り先になる"></label>
             <div class="pair">
@@ -67,7 +99,7 @@
               <label><span>テストの柵（任意）</span><input id="import-tests" placeholder="tests"></label>
             </div>
           </div>
-          <div class="actions"><span id="import-state"></span><button id="import">取り込む（loop-import）</button></div>
+          <div class="actions"><span id="import-state"></span><button id="import">取り込む（swa-import）</button></div>
           <pre id="import-log" hidden></pre>
         </article>
       </div>
@@ -81,6 +113,7 @@
     <section><h2>成果物</h2><div id="launchers" class="actions"></div></section>
     <section><div class="section-title"><h2>役割ごとの消費</h2><div class="controls"><div id="token-legend" class="legend"></div><div id="role-metric" class="toggle"><button data-value="tokens" aria-pressed="true">トークン</button><button data-value="usd" aria-pressed="false">USD</button></div></div></div><article class="chart"><div id="token-chart" class="plot"></div><details><summary>表で見る</summary><div class="table-wrap"><table><thead><tr><th>回</th><th>写し</th><th>開始</th><th>結果</th><th>プランナー</th><th>クリティック</th><th>ソルバー</th></tr></thead><tbody id="token-table"></tbody></table></div></details></article></section>
     <section><div class="section-title"><h2>トークンの種類ごとの消費</h2><div class="controls"><div id="kind-legend" class="legend blocks"></div><div id="kind-role" class="toggle"><button data-value="all" aria-pressed="true">全体</button><button data-value="planner" aria-pressed="false">プランナー</button><button data-value="critic" aria-pressed="false">クリティック</button><button data-value="solver" aria-pressed="false">ソルバー</button></div></div></div><article class="chart"><div id="kind-chart" class="plot"></div><details><summary>表で見る</summary><div class="table-wrap"><table><thead><tr><th>回</th><th>写し</th><th>開始</th><th>キャッシュ読み取り</th><th>キャッシュ書き込み</th><th>入力</th><th>出力</th></tr></thead><tbody id="kind-table"></tbody></table></div></details></article></section>
+    <section><div class="section-title"><h2>モデルごとの消費</h2><div class="controls"><div id="model-legend" class="legend blocks"></div><div id="model-metric" class="toggle"><button data-value="tokens" aria-pressed="true">トークン</button><button data-value="usd" aria-pressed="false">USD</button></div><div id="model-role" class="toggle"><button data-value="all" aria-pressed="true">全体</button><button data-value="planner" aria-pressed="false">プランナー</button><button data-value="critic" aria-pressed="false">クリティック</button><button data-value="solver" aria-pressed="false">ソルバー</button></div></div></div><article class="chart"><div id="model-chart" class="plot"></div><details><summary>表で見る</summary><div class="table-wrap"><table><thead><tr id="model-head"></tr></thead><tbody id="model-table"></tbody></table></div></details></article></section>
     <section><h2>最近の台帳</h2><div class="table-wrap"><table><thead><tr><th>時刻</th><th>イベント</th><th>モジュール</th></tr></thead><tbody id="events"></tbody></table></div></section>
   </main>
   <template id="request-template"><article class="request"><div><span class="badge"></span><h3></h3></div><pre></pre><textarea maxlength="4000" placeholder="確認結果を記録"></textarea><div class="request-actions"></div></article></template>

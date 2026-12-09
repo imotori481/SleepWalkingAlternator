@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from host.dashboard.state import DashboardState, read_jsonl
+from host.dashboard.state import TOKEN_COLUMNS, DashboardState, read_jsonl
 
 
 class DashboardFixture(unittest.TestCase):
@@ -51,6 +51,14 @@ class ReadingState(DashboardFixture):
         nested.mkdir()
         (nested / "board.md").write_text("", encoding="utf-8")
         self.assertEqual(self.state.snapshot()["steps"]["ids"], ["S1", "S2", "game/board"])
+
+    def test_a_change_is_counted_under_its_unit_id(self):
+        changes = self.project / "docs" / "changes"
+        changes.mkdir()
+        (changes / "Rate.md").write_text("", encoding="utf-8")
+        self.ledger({"event": "GREEN", "step": "changes/Rate"})
+        self.assertEqual(self.state.snapshot()["steps"],
+                         {"total": 3, "green": 1, "ids": ["S1", "S2", "changes/Rate"]})
 
     def test_the_phase_is_the_stage(self):
         self.assertEqual(self.state.snapshot()["phase"], "not_started")
@@ -117,6 +125,43 @@ class TokenRuns(DashboardFixture):
                          {"input": 4, "cache_write": 100, "cache_read": 150, "output": 20})
         self.assertEqual(run["tokens"]["critic"], 274)
         self.assertEqual(run["usd"], {"planner": 0.0, "critic": 0.75, "solver": 0.0})
+
+    def test_each_role_keeps_its_tokens_and_cost_by_model(self):
+        # サブエージェントは別のモデルで動く。その分は model_usage にしか出ない。
+        self.ledger(
+            {"ts": "1", "event": "SPEC_IMPORT"},
+            {**usage("solver", input_tokens=4), "models": ["claude-haiku-5-5", "claude-opus-5-5"],
+             "model_usage": {
+                 "claude-opus-5-5": {"inputTokens": 4, "outputTokens": 20, "cacheReadInputTokens": 100,
+                                     "cacheCreationInputTokens": 6, "costUSD": 0.5},
+                 "claude-haiku-5-5": {"inputTokens": 1, "outputTokens": 5, "cacheReadInputTokens": 30,
+                                      "cacheCreationInputTokens": 9, "costUSD": 0.25}}},
+            {**usage("solver", output_tokens=10), "models": ["claude-opus-5-5"], "cost_usd": 0.125},
+            {**usage("planner", output_tokens=3), "models": []},
+        )
+        run = self.state.snapshot()["token_runs"][0]
+        self.assertEqual(run["models"]["solver"], {
+            "claude-opus-5-5": {"tokens": 140, "usd": 0.625},
+            "claude-haiku-5-5": {"tokens": 45, "usd": 0.25}})
+        self.assertEqual(run["models"]["planner"], {"unknown": {"tokens": 3, "usd": 0.0}})
+        self.assertEqual(run["models"]["critic"], {})
+
+    def test_the_stored_run_keeps_its_models(self):
+        self.ledger({"ts": "1", "event": "SPEC_IMPORT"},
+                    {**usage("solver"), "model_usage": {
+                        "claude-haiku-5-5": {"inputTokens": 1, "outputTokens": 5, "costUSD": 0.25}}})
+        before = self.state.snapshot()["token_runs"]
+        (self.project / "plan" / "ledger.jsonl").unlink()
+        self.assertEqual(self.state.snapshot()["token_runs"], before)
+
+    def test_a_stored_row_without_models_has_no_breakdown(self):
+        # models の列を持つ前の控えも読む。
+        columns = [c for c in TOKEN_COLUMNS if c != "models"]
+        (Path(self.temp.name) / "token-history.csv").write_text(
+            ",".join(columns) + "\n" + ",".join(["game", "1", "green", "1"] + ["0"] * (len(columns) - 4))
+            + "\n", encoding="utf-8")
+        runs = self.state.snapshot()["token_runs"]
+        self.assertEqual(runs[0]["models"], {"planner": {}, "critic": {}, "solver": {}})
 
     def test_a_second_spec_import_starts_the_next_loop(self):
         self.ledger(
@@ -205,6 +250,13 @@ class Decisions(DashboardFixture):
         self.assertEqual(record["decision"], "approve")
         snapshot = self.state.snapshot()
         self.assertEqual((snapshot["pending"], snapshot["phase"]), ([], "human_reviewed"))
+
+    def test_a_revision_keeps_the_review_until_the_module_is_reopened(self):
+        self.all_green()
+        request = self.state.snapshot()["pending"][0]
+        self.state.decide("review", request["id"], "revise", "窓が開かない")
+        snapshot = self.state.snapshot()
+        self.assertEqual((snapshot["pending"], snapshot["phase"]), ([], "review"))
 
     def test_a_stale_or_invented_request_is_refused(self):
         with self.assertRaisesRegex(ValueError, "no longer pending"):

@@ -1,11 +1,11 @@
-"""`loop now` の JSON を組み立てる。ホストのダッシュボードが SSH で読む。
+"""`swa now` の JSON を組み立てる。ホストのダッシュボードが SSH で読む。
 
 保守ユーザーが sudo なしで流す。ダッシュボードは端末の無い SSH で呼ぶので、
 パスワードを訊けない。台帳のある plan/ は runner だけが読めるので、ここで読むのは
-/srv/loop/logs だけだ。ここは humanw 経由で保守ユーザーが読める。
+/srv/swa/logs だけだ。ここは humanw 経由で保守ユーザーが読める。
 
-今の回のトークン数も、クリティックの指摘も、ログから読む。写しの台帳に届くのは
-コミットのときだけで、設計を書いている途中や、批評の前に止まったときには届かない。
+今の回のトークン数は、ログから読む。写しの台帳に届くのはコミットのときだけで、
+設計を書いている途中や、批評の前に止まったときには届かない。
 """
 
 from __future__ import annotations
@@ -19,14 +19,11 @@ import time
 
 ROLES = ("planner", "critic", "solver")
 
-# 行の形は loop（finish と step）と loop.py（record_usage と cmd_modules_critique）が決める。
-# 変えるときはここも合わせる。
-LOOP_HEADER = re.compile(r"^=== loop (\w+) 開始 \((\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\)")
-STEP_HEADER = re.compile(r"^--- loop\.py .* \((\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\)$")
+# 行の形は swa（finish）と swa.py（record_usage）が決める。変えるときはここも合わせる。
+SWA_HEADER = re.compile(r"^=== swa (\w+) 開始 \((\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\)")
 USAGE = re.compile(r"^\[USAGE\] who=(\w+) ")
 FIELD = re.compile(r"(\w+)=(\S+)")
 KINDS = ("input", "cache_write", "cache_read", "output")
-CRITIQUE_HEADER = "=== critique "
 ALL_GREEN = "全モジュールが緑"
 
 
@@ -39,7 +36,7 @@ def read(path, parse):
 
 
 def last_result(handle):
-    lines = [line.strip()[4:] for line in handle if line.startswith("=== loop ")]
+    lines = [line.strip()[4:] for line in handle if line.startswith("=== swa ")]
     return lines[-1] if lines else None
 
 
@@ -49,7 +46,7 @@ def stamp(day: str, clock: str) -> str:
 
 
 def project_logs(logs: str, project: str) -> list[str]:
-    """プロジェクトの走行ログを古い順に。名前は loop の start が付ける <project>-<日付>-<時刻>.log。
+    """プロジェクトの走行ログを古い順に。名前は swa の start が付ける <project>-<日付>-<時刻>.log。
 
     <project>-latest.log は同じものへのリンクなので外す。名前は日付と時刻の形で
     照らす。`game-[0-9]*` では、game-2 というプロジェクトのログまで拾う。
@@ -94,10 +91,10 @@ def add_usage(loop: dict, line: str) -> None:
 
 
 def current_loop(paths: list[str]) -> dict | None:
-    """最後の `loop go` から後のログを足し、今の回のトークン数と最後の指摘を返す。
+    """最後の `swa go` から後のログを足し、今の回のトークン数を返す。
 
-    1回は `loop go` から完了まで。途中の承認、差し戻し、`loop continue` は同じ回に入る。
-    `loop go` のログが無ければ None。
+    1回は `swa go` から完了まで。途中の承認、差し戻し、`swa continue` は同じ回に入る。
+    `swa go` のログが無ければ None。
     """
     loop = None
     for path in paths:
@@ -106,32 +103,17 @@ def current_loop(paths: list[str]) -> dict | None:
                 lines = handle.read().splitlines()
         except OSError:
             continue
-        header = LOOP_HEADER.match(lines[0]) if lines else None
+        header = SWA_HEADER.match(lines[0]) if lines else None
         if header and header.group(1) == "go":
             loop = {"started": stamp(header.group(2), header.group(3)), "calls": 0,
                     "tokens": dict.fromkeys(ROLES, 0),
                     "kinds": {role: dict.fromkeys(KINDS, 0) for role in ROLES},
-                    "usd": dict.fromkeys(ROLES, 0.0), "critique": None}
+                    "usd": dict.fromkeys(ROLES, 0.0)}
         if loop is None:
             continue
-        at = None
-        block = None
         for line in lines:
-            if block is not None:
-                if not line.startswith(("[", "===", "---")):
-                    block.append(line)
-                    continue
-                loop["critique"] = {"at": at, "text": "\n".join(block).strip()}
-                block = None
-            step = STEP_HEADER.match(line)
-            if step:
-                at = stamp(step.group(1), step.group(2))
             if USAGE.match(line):
                 add_usage(loop, line)
-            if line.startswith(CRITIQUE_HEADER):
-                block = [line]
-        if block is not None:
-            loop["critique"] = {"at": at, "text": "\n".join(block).strip()}
     return loop
 
 
@@ -151,6 +133,13 @@ def findings(logs: str) -> dict | None:
     return value if isinstance(value, dict) and isinstance(value.get("modes"), dict) else None
 
 
+def auto(logs: str) -> str:
+    """Auto/Manual。swa.py の auto set が human/in に置き、誰でも読める。無ければ Manual。"""
+    value = read(os.path.join(os.path.dirname(logs), "human", "in", "AUTO.json"), json.load)
+    mode = value.get("mode") if isinstance(value, dict) else None
+    return mode if mode in ("manual", "auto") else "manual"
+
+
 def head_branch(repo: str) -> str | None:
     """bare の HEAD が指すブランチ。HEAD は runner の所有だが、誰でも読める。"""
     value = read(os.path.join(repo, "HEAD"), lambda handle: handle.read().strip())
@@ -158,10 +147,26 @@ def head_branch(repo: str) -> str | None:
     return value[len(prefix):] if value and value.startswith(prefix) else None
 
 
-def projects(logs: str, current: str) -> list[dict]:
-    """箱のプロジェクトの一覧。loop-project.sh の list と同じ見分け方をする。
+def head_commit(repo: str, branch: str | None) -> str | None:
+    """bare の `branch` の先のコミット。ランナーが送るたびに進む。ホストの写しを引く合図になる。"""
+    if not branch:
+        return None
+    ref = f"refs/heads/{branch}"
+    loose = read(os.path.join(repo, *ref.split("/")), lambda handle: handle.read().strip())
+    if loose:
+        return loose
+    packed = read(os.path.join(repo, "packed-refs"), lambda handle: handle.read().splitlines())
+    for line in packed or []:
+        commit, _, name = line.partition(" ")
+        if name == ref:
+            return commit
+    return None
 
-    parked/ は root だけが入れるが、/srv/loop/projects/<名前> は誰でも読めるので、
+
+def projects(logs: str, current: str) -> list[dict]:
+    """箱のプロジェクトの一覧。swa-project.sh の list と同じ見分け方をする。
+
+    parked/ は root だけが入れるが、/srv/swa/projects/<名前> は誰でも読めるので、
     あるかどうかは分かる。
     """
     root = os.path.join(os.path.dirname(logs), "projects")
@@ -176,8 +181,10 @@ def projects(logs: str, current: str) -> list[dict]:
             continue
         state = ("current" if name == current
                  else "parked" if os.path.isdir(os.path.join(path, "parked")) else "new")
-        found.append({"name": name, "state": state,
-                      "branch": head_branch(os.path.join(path, "repo.git"))})
+        repo = os.path.join(path, "repo.git")
+        branch = head_branch(repo)
+        found.append({"name": name, "state": state, "branch": branch,
+                      "head": head_commit(repo, branch)})
     return found
 
 
@@ -200,6 +207,7 @@ def main(argv: list[str]) -> int:
     print(json.dumps({"project": project, "running": running,
                       "now": read(os.path.join(logs, "now.json"), json.load),
                       "last": last, "loop": loop, "findings": findings(logs),
+                      "auto": auto(logs),
                       "projects": projects(logs, project),
                       "switch": switch(logs, moving == "true")},
                      ensure_ascii=False))

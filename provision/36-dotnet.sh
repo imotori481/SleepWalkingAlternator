@@ -7,14 +7,14 @@
 #   1. パッケージはローカルのフィードから入れる。NuGet のフィードはプロジェクトが
 #      restore のたびに読むもので、egress を閉じた後も、このフォルダだけで足りる
 #      ようにしておく。ネットワークに出るのは、版を変えたときのこのスクリプトだけ
-#   2. csproj はプロジェクトの外（/srv/loop/dotnet/build）に置き、ランナーが柵の
+#   2. csproj はプロジェクトの外（/srv/swa/dotnet/build）に置き、ランナーが柵の
 #      場所から書く。プロジェクトの根に置くと、取り込んだ Unity のプロジェクトでは
 #      IDE が Unity の生成した csproj と一緒にそれを拾い、Directory.Build.props は
 #      Unity の csproj の出力先まで変えてしまう
 set -euo pipefail
 cd "$(dirname "$0")"
 
-TOOLS=/srv/loop/dotnet
+TOOLS=/srv/swa/dotnet
 FEED="$TOOLS/feed"
 BUILD="$TOOLS/build"
 
@@ -25,20 +25,22 @@ BUILD="$TOOLS/build"
 #
 # SDK は2つ入れる。Unity の計画は 8 で、Promete の計画は 10 で走る。Promete 2.1.0 は
 # net10.0 だけを持つ。どちらを使うかは、ランナーが build に置く global.json が決める
-# （loop.py の dotnet_global_json）。
+# （swa.py の dotnet_global_json）。
 DOTNET_SDKS="8.0 10.0"
 NUNIT_VERSION="3.14.0"
 NUNIT_ADAPTER_VERSION="4.6.0"
 TEST_SDK_VERSION="17.11.1"
 JUNIT_LOGGER_VERSION="4.1.0"
 PROMETE_VERSION="2.1.0"
+# Promete の Agent Skill を取るタグ。パッケージと同じ版のものにする。
+PROMETE_SKILL_TAG="core-$PROMETE_VERSION"
 
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 
-install -d -o root -g root -m 755 /srv/loop/bin
-install -o root -g root -m 755 bin/smoke-dotnet /srv/loop/bin/smoke-dotnet
-install -o root -g root -m 755 bin/probe-unity /srv/loop/bin/probe-unity
-install -o root -g root -m 755 bin/probe-promete /srv/loop/bin/probe-promete
+install -d -o root -g root -m 755 /srv/swa/bin
+install -o root -g root -m 755 bin/smoke-dotnet /srv/swa/bin/smoke-dotnet
+install -o root -g root -m 755 bin/probe-unity /srv/swa/bin/probe-unity
+install -o root -g root -m 755 bin/probe-promete /srv/swa/bin/probe-promete
 
 # ---- SDK -------------------------------------------------------------------
 # Ubuntu の archive にある .NET を使う。Microsoft の apt リポジトリを足すと、
@@ -54,14 +56,18 @@ dotnet --list-sdks
 
 # ---- ローカルのフィード -----------------------------------------------------
 # 版が変わったときだけネットワークに出る。egress を閉じた後にこのスクリプトを
-# 流し直しても、版が同じなら何もしない。
-WANT="NUnit=$NUNIT_VERSION NUnit3TestAdapter=$NUNIT_ADAPTER_VERSION Microsoft.NET.Test.Sdk=$TEST_SDK_VERSION JunitXml.TestLogger=$JUNIT_LOGGER_VERSION Promete=$PROMETE_VERSION"
+# 流し直しても、版が同じなら何もしない。取り方を変えたときも取り直すように、
+# pruning=off を印として並べる。
+WANT="NUnit=$NUNIT_VERSION NUnit3TestAdapter=$NUNIT_ADAPTER_VERSION Microsoft.NET.Test.Sdk=$TEST_SDK_VERSION JunitXml.TestLogger=$JUNIT_LOGGER_VERSION Promete=$PROMETE_VERSION pruning=off"
 install -d -o root -g root -m 755 "$TOOLS"
 if [ "$(cat "$FEED/.versions" 2>/dev/null)" != "$WANT" ]; then
   WORK="$(mktemp -d)"
   trap 'rm -rf "$WORK"' EXIT
   # テストのパッケージは net8.0 と net10.0 の両方で、Promete は net10.0 で restore する。
   # 推移的な依存は対象ごとに違いうる。両方を拾うには SDK 10 が要る。
+  # SDK 10 は、ランタイムが持つパッケージを restore から外す（pruning）。SDK 8 は外さず、
+  # Microsoft.NET.Test.Sdk が引く System.Reflection.Metadata をフィードに求める。
+  # pruning を切り、どちらの SDK が求めるものもフィードに入れる。
   cat > "$WORK/global.json" <<EOF
 {"sdk": {"version": "10.0.100", "rollForward": "latestFeature", "allowPrerelease": false}}
 EOF
@@ -69,6 +75,7 @@ EOF
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RestoreEnablePackagePruning>false</RestoreEnablePackagePruning>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="NUnit" Version="$NUNIT_VERSION" />
@@ -98,22 +105,35 @@ cat > "$TOOLS/nuget.config" <<EOF
 <configuration>
   <packageSources>
     <clear />
-    <add key="loop" value="$FEED" />
+    <add key="swa" value="$FEED" />
   </packageSources>
 </configuration>
 EOF
 
 # ---- ライブラリの参照 -------------------------------------------------------
 # プランナーとソルバーが Promete の型とメンバーを実物から知るための索引。フィードの
-# パッケージの XML ドキュメントから作る（loop_refs.py）。版が変わったときだけ作り直す。
-REFS=/srv/loop/refs
+# パッケージの XML ドキュメントから作る（swa_refs.py）。
+#
+# Promete が配る Agent Skill（SKILL.md と references/ のガイド）も skill/ に写す。
+# ソルバーは --safe-mode で走り、HOME も使い捨てなので、スキルとしては読み込めない。
+# ファイルとして置き、ブリーフで場所を伝える（swa.py の library_refs_section）。
+# 版かタグが変わったときだけ作り直し、そのときだけ GitHub に出る。
+REFS=/srv/swa/refs
+REFS_WANT="$PROMETE_VERSION skill=$PROMETE_SKILL_TAG"
 install -d -o root -g root -m 755 "$REFS"
-if [ "$(cat "$REFS/promete/.version" 2>/dev/null)" != "$PROMETE_VERSION" ]; then
+if [ "$(cat "$REFS/promete/.version" 2>/dev/null)" != "$REFS_WANT" ]; then
   pkg="$(find "$FEED" -maxdepth 1 -iname "promete.$PROMETE_VERSION.nupkg" | head -n 1)"
   [ -n "$pkg" ] || { echo "36-dotnet: promete.$PROMETE_VERSION.nupkg がフィードに無い" >&2; exit 1; }
   rm -rf "$REFS/promete.new"
-  python3 loop_refs.py xml "$pkg" Promete.xml "$REFS/promete.new"
-  echo "$PROMETE_VERSION" > "$REFS/promete.new/.version"
+  python3 swa_refs.py xml "$pkg" Promete.xml "$REFS/promete.new"
+  install -d -m 755 "$REFS/promete.new/skill"
+  # アーカイブの中は Promete-<タグ>/plugins/promete/skills/promete/... なので5段外す。
+  curl -fsSL "https://codeload.github.com/prometeapp/Promete/tar.gz/refs/tags/$PROMETE_SKILL_TAG" \
+    | tar -xz -C "$REFS/promete.new/skill" --strip-components=5 \
+        --wildcards "*/plugins/promete/skills/promete/*"
+  [ -f "$REFS/promete.new/skill/SKILL.md" ] \
+    || { echo "36-dotnet: $PROMETE_SKILL_TAG に Promete のスキルが無い" >&2; exit 1; }
+  echo "$REFS_WANT" > "$REFS/promete.new/.version"
   rm -rf "$REFS/promete"
   mv "$REFS/promete.new" "$REFS/promete"
 fi
@@ -130,7 +150,7 @@ install -d -o runner -g runner -m 700 "$BUILD"
 
 # ---- 検査 ------------------------------------------------------------------
 fail=0
-if ! sudo -u runner -H /srv/loop/bin/smoke-dotnet; then
+if ! sudo -u runner -H /srv/swa/bin/smoke-dotnet; then
   echo "FAIL: 凍結したフィードで C# のテストを走らせられない（Unity か Promete の組み合わせ）"; fail=1
 fi
 for who in solver planner critic; do
@@ -138,9 +158,11 @@ for who in solver planner critic; do
   if sudo -u "$who" test -w "$FEED"; then
     echo "FAIL: $who should NOT be able to: test -w $FEED"; fail=1
   fi
-  if ! sudo -u "$who" test -r "$REFS/promete/MEMBERS.txt"; then
-    echo "FAIL: $who should be able to: test -r $REFS/promete/MEMBERS.txt"; fail=1
-  fi
+  for ref in MEMBERS.txt skill/SKILL.md; do
+    if ! sudo -u "$who" test -r "$REFS/promete/$ref"; then
+      echo "FAIL: $who should be able to: test -r $REFS/promete/$ref"; fail=1
+    fi
+  done
   if sudo -u "$who" test -w "$REFS/promete"; then
     echo "FAIL: $who should NOT be able to: test -w $REFS/promete"; fail=1
   fi

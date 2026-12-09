@@ -1,7 +1,7 @@
 """最終確認を承認したら、承認した状態を親ブランチへの PR として出す。
 
 GitHub とやり取りするのはホストだけだ。箱には GitHub の資格情報を置かない。
-ここで使うのは、`loop-import` が作ったクローン（`<mirrors>\\projects\\<name>`）と、
+ここで使うのは、`swa-import` が作ったクローン（`<mirrors>\\projects\\<name>`）と、
 その中の `origin`、それにホストの `gh` の認証だ。
 
 作業ツリーには一切触れない。クローンには、Unity が開いて書き換えた未コミットの
@@ -9,13 +9,13 @@ GitHub とやり取りするのはホストだけだ。箱には GitHub の資�
 断られる。PR のコミットは一時的な index の上で組み立てる。
 
 PR に出すのは、写し `project` の HEAD と同じコミットだけだ。承認はその HEAD の
-ALL_GREEN に対してなされた。クローンの `loop/<branch>` がそれと違えば、承認して
+ALL_GREEN に対してなされた。クローンの `swa/<branch>` がそれと違えば、承認して
 いないものを出すことになるので断る。
 
 コマンドは引数配列のまま shell=False で流す。HTTP の値はブランチ名にも引数にも
 入らない。入るのは、人が書いた承認のメモを PR の本文にするところだけだ。
 
-全モジュールが緑になる前の状態は、下書きの PR として出せる（`loop-pr`）。緑の判定には
+全モジュールが緑になる前の状態は、下書きの PR として出せる（`swa-pr`）。緑の判定には
 触れない。出すのは写しの HEAD、つまり最後に緑になったモジュールのコミットで、本文に
 残りのモジュールを並べる。箱の作業ブランチが写しの HEAD より先にあれば、本文に印を付ける。
 
@@ -40,15 +40,18 @@ try:
 except ImportError:  # 直接実行したとき: python host/dashboard/pullrequest.py
     from state import design_modules, green_modules, read_jsonl
 
-# 箱が置いた環境のファイルと設計。PR には要らない。docs/COMMANDS.md の手順と同じ。
-REMOVED = ("plan", "docs/spec", "docs/basic", "docs/modules",
-           "conftest.py", "index.html", "vitest.config.mjs")
+# 箱が置いた環境のファイルと、走行の記録と、取り込んだ仕様書。PR には要らない。
+# プランナーが書いた設計書（docs/basic、docs/modules、docs/changes）は作業リポジトリに残す。
+# docs/COMMANDS.md の手順と同じ。
+REMOVED = ("plan", "docs/spec", "conftest.py", "index.html", "vitest.config.mjs")
 # .gitignore は箱が行を足している。親ブランチの版に戻し、無ければ消す。
 GITIGNORE = ".gitignore"
-BASE_KEY = "branch.{}.loopBase"
+BASE_KEY = "branch.{}.swaBase"
+# 取り込んだ Issue の番号。記録があれば PR の本文に Closes を置く（issue.py）。
+ISSUE_KEY = "branch.{}.swaIssue"
 PR_SUFFIX = "-pr"
 DRAFT_SUFFIX = "-draft"
-# loop-pull のライブの写し。loop-dashboard.cmd の PROJECT と同じ。
+# swa-pull のライブの写し。swa-dashboard.cmd の PROJECT と同じ。
 MIRROR = Path(r"C:\dev\roop-engin\project")
 TIMEOUT_SECONDS = 120
 # 箱の作業ブランチの先を読むときの ssh。箱が止まっていても待ち続けない。
@@ -70,8 +73,13 @@ def github_repo(url: str) -> str:
     return match.group("repo")
 
 
-def pr_body(branch: str, modules: list[str], note: str) -> str:
-    lines = ["SWA が全モジュールを緑にし、人が成果物を動かして承認した。", "",
+def closes(issue: str) -> list[str]:
+    """本文の先頭に置く行。マージで Issue が閉じる。"""
+    return [f"Closes #{issue}", ""] if issue else []
+
+
+def pr_body(branch: str, modules: list[str], note: str, issue: str = "") -> str:
+    lines = [*closes(issue), "SWA が全モジュールを緑にし、人が成果物を動かして承認した。", "",
              f"- モジュール: {', '.join(modules) or '-'}",
              f"- 作業ブランチ: `{branch}` から、設計と箱の環境のファイルを除いた版"]
     if note.strip():
@@ -80,8 +88,8 @@ def pr_body(branch: str, modules: list[str], note: str) -> str:
 
 
 def draft_body(branch: str, green: list[str], remaining: list[str],
-               behind: bool | None = False) -> str:
-    lines = ["SWA が途中まで緑にした状態。残りのモジュールは緑になっておらず、人の承認もまだ。", "",
+               behind: bool | None = False, issue: str = "") -> str:
+    lines = [*closes(issue), "SWA が途中まで緑にした状態。残りのモジュールは緑になっておらず、人の承認もまだ。", "",
              f"- 緑のモジュール: {', '.join(green)}",
              f"- 残りのモジュール: {', '.join(remaining)}",
              f"- 作業ブランチ: `{branch}` から、設計と箱の環境のファイルを除いた版"]
@@ -142,36 +150,36 @@ class PullRequests:
         return self._cmd(["git", "-C", str(clone), *args], clone, env, check)
 
     def locate(self) -> tuple[Path, str, str]:
-        """写しの HEAD を loop/<branch> に持つクローンと、そのブランチと、コミット。"""
+        """写しの HEAD を swa/<branch> に持つクローンと、そのブランチと、コミット。"""
         head = self._git(self.mirror, "rev-parse", "HEAD")
         if not self.clones.is_dir():
             raise PullRequestError(f"no imported projects in {self.clones}")
         for clone in sorted(self.clones.iterdir()):
             if not (clone / ".git").exists():
                 continue
-            refs = self._git(clone, "for-each-ref", "refs/remotes/loop",
+            refs = self._git(clone, "for-each-ref", "refs/remotes/swa",
                              "--format=%(objectname) %(refname)", check=False)
             for line in refs.splitlines():
                 sha, _, ref = line.partition(" ")
-                if sha == head and ref != "refs/remotes/loop/HEAD":
-                    return clone, ref.removeprefix("refs/remotes/loop/"), head
+                if sha == head and ref != "refs/remotes/swa/HEAD":
+                    return clone, ref.removeprefix("refs/remotes/swa/"), head
         raise PullRequestError(
-            "the approved commit is in no imported project's loop/<branch>. "
-            "Run loop-pull, or the project was not made with loop-import")
+            "the approved commit is in no imported project's swa/<branch>. "
+            "Run swa-pull, or the project was not made with swa-import")
 
     def open(self, modules: list[str], note: str) -> dict[str, Any]:
         """承認した ALL_GREEN を PR にする。下書きが開いていれば、それを正式にする。"""
         with self._lock:
-            return self._open(PR_SUFFIX, lambda branch, behind: (
-                f"{branch}: SWA の成果", pr_body(branch, modules, note)), draft=False)
+            return self._open(PR_SUFFIX, lambda branch, behind, issue: (
+                f"{branch}: SWA の成果", pr_body(branch, modules, note, issue)), draft=False)
 
     def open_draft(self) -> dict[str, Any]:
         """最後に緑になったモジュールまでを、<branch>-draft からの下書きの PR にする。"""
         green, remaining = draft_modules(self.mirror)
         with self._lock:
-            result = self._open(DRAFT_SUFFIX, lambda branch, behind: (
+            result = self._open(DRAFT_SUFFIX, lambda branch, behind, issue: (
                 f"{branch}: SWA の途中の成果",
-                draft_body(branch, green, remaining, behind)), draft=True)
+                draft_body(branch, green, remaining, behind, issue)), draft=True)
         return {**result, "green": green, "remaining": remaining}
 
     def _find(self, clone: Path, repo: str, head_branch: str, base: str) -> str:
@@ -184,14 +192,14 @@ class PullRequests:
     def _behind(self, clone: Path, branch: str, head: str) -> bool | None:
         """箱の作業ブランチが写しの HEAD より先にあるか。箱に届かなければ None。"""
         try:
-            line = self._git(clone, "-c", f"core.sshCommand={BOX_SSH}", "ls-remote", "loop",
+            line = self._git(clone, "-c", f"core.sshCommand={BOX_SSH}", "ls-remote", "swa",
                              f"refs/heads/{branch}", check=False)
         except PullRequestError:
             return None
         tip = line.split()[0] if line else ""
         return None if not tip else tip != head
 
-    def _open(self, suffix: str, describe: Callable[[str, bool | None], tuple[str, str]],
+    def _open(self, suffix: str, describe: Callable[[str, bool | None, str], tuple[str, str]],
               draft: bool) -> dict[str, Any]:
         clone, branch, head = self.locate()
         branch = safe_ref(branch, "the working branch")
@@ -203,7 +211,9 @@ class PullRequests:
         base = safe_ref(base, BASE_KEY.format(branch))
         repo = github_repo(self._git(clone, "remote", "get-url", "origin"))
         behind = self._behind(clone, branch, head) if draft else False
-        title, body = describe(branch, behind)
+        # 番号は本文にだけ入る。数字でない記録は Closes にしない。
+        issue = self._git(clone, "config", "--get", ISSUE_KEY.format(branch), check=False)
+        title, body = describe(branch, behind, issue if issue.isdigit() else "")
 
         head_branch = branch + suffix
         existing = self._find(clone, repo, head_branch, base)
@@ -264,10 +274,10 @@ class PullRequests:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="loop-pr",
+        prog="swa-pr",
         description="send the modules that are green so far as a draft pull request")
     parser.add_argument("--project", type=Path, default=MIRROR,
-                        help=f"the live mirror loop-pull writes (default: {MIRROR})")
+                        help=f"the live mirror swa-pull writes (default: {MIRROR})")
     args = parser.parse_args(argv)
     mirror = args.project.resolve()
     try:
@@ -281,7 +291,7 @@ def main(argv: list[str]) -> int:
           f"({'opened' if result['created'] else 'updated'})")
     print(result["url"])
     if result["behind"]:
-        print("NOTE: the box is ahead of the mirror. Run loop-pull, then loop-pr again")
+        print("NOTE: the box is ahead of the mirror. Run swa-pull, then swa-pr again")
     elif result["behind"] is None:
         print("NOTE: could not reach the box to see whether the mirror is behind it")
     return 0

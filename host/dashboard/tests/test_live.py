@@ -30,7 +30,7 @@ class LiveView(unittest.TestCase):
         self.assertEqual(self.live.fetch(), {"running": True})
         argv = run.call_args.args[0]
         self.assertEqual(argv[0], "ssh")
-        self.assertEqual(argv[-3:], ["loop-dev", "loop", "now"])
+        self.assertEqual(argv[-3:], ["swa-dev", "swa", "now"])
         self.assertIs(run.call_args.kwargs["shell"], False)
 
     @patch("host.dashboard.live.subprocess.run")
@@ -64,7 +64,7 @@ class LiveView(unittest.TestCase):
 
     @patch("host.dashboard.live.subprocess.run")
     def test_an_answer_that_is_not_json_is_an_error(self, run):
-        run.return_value = answered("bash: loop: command not found")
+        run.return_value = answered("bash: swa: command not found")
         self.assertIn("not JSON", self.live.fetch()["error"])
 
     @patch("host.dashboard.live.subprocess.run")
@@ -78,13 +78,13 @@ class LiveView(unittest.TestCase):
 class ActOnTheSandbox(LiveView):
     @patch("host.dashboard.live.subprocess.run")
     def test_a_refusal_carries_the_sandbox_reason(self, run):
-        run.return_value = answered(returncode=1, stderr="loop: 承認するせきに来ていない")
+        run.return_value = answered(returncode=1, stderr="swa: 承認するせきに来ていない")
         with self.assertRaisesRegex(ValueError, "承認するせきに来ていない"):
             self.live.approve()
 
     def dash_request(self, run):
-        """`loop dash` に渡った要求。コマンドは sudoers が許すものから動かない。"""
-        self.assertEqual(run.call_args.args[0][-4:], ["sudo", "-n", "/usr/local/bin/loop", "dash"])
+        """`swa dash` に渡った要求。コマンドは sudoers が許すものから動かない。"""
+        self.assertEqual(run.call_args.args[0][-4:], ["sudo", "-n", "/usr/local/bin/swa", "dash"])
         self.assertIs(run.call_args.kwargs["shell"], False)
         return json.loads(run.call_args.kwargs["input"])
 
@@ -102,11 +102,27 @@ class ActOnTheSandbox(LiveView):
     def test_the_spec_travels_on_stdin_and_never_on_the_command_line(self, run):
         run.return_value = answered("裏で走らせた")
         text = "# 仕様書\n$(rm -rf /)\n"
-        self.live.start_loop(text, "csharp", "unity")
+        self.live.start_loop(text, "csharp", "unity", "existing")
         self.assertEqual(self.dash_request(run),
                          {"action": "go", "spec": text, "language": "csharp",
-                          "framework": "unity"})
+                          "framework": "unity", "mode": "existing", "approval": "manual"})
         self.assertNotIn("rm -rf", " ".join(run.call_args.args[0]))
+        self.live.start_loop(text, "python", "", "new", "auto")
+        self.assertEqual(self.dash_request(run)["approval"], "auto")
+
+    @patch("host.dashboard.live.subprocess.run")
+    def test_a_rust_toolchain_is_installed_by_a_request(self, run):
+        run.return_value = answered("Rust 1.85.0 を裏で入れ始めた")
+        self.live.install_rust_toolchain("1.85.0")
+        self.assertEqual(self.dash_request(run), {"action": "rust-toolchain", "version": "1.85.0"})
+
+    @patch("host.dashboard.live.subprocess.run")
+    def test_auto_and_manual_are_switched_by_a_request(self, run):
+        run.return_value = answered("now auto")
+        self.live.set_auto("auto")
+        self.assertEqual(self.dash_request(run), {"action": "auto", "mode": "auto"})
+        self.live.set_auto("manual")
+        self.assertEqual(self.dash_request(run), {"action": "auto", "mode": "manual"})
 
     @patch("host.dashboard.live.subprocess.run")
     def test_the_gate_actions_are_requests_too(self, run):
@@ -137,6 +153,10 @@ class ActOnTheSandbox(LiveView):
         self.live.set_model("solver", "claude-opus-5-5", "high")
         self.assertEqual(self.dash_request(run), {"action": "model", "role": "solver",
                                                   "model": "claude-opus-5-5", "effort": "high"})
+        self.live.set_model("planner", "", "", "claude-haiku-5-5")
+        self.assertEqual(self.dash_request(run), {"action": "model", "role": "planner",
+                                                  "model": "", "effort": "",
+                                                  "subagent": "claude-haiku-5-5"})
 
     @patch("host.dashboard.live.subprocess.run")
     def test_settings_are_read_as_json(self, run):

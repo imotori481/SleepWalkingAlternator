@@ -13,24 +13,30 @@ import secrets
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 try:
     from .access import LOCAL, Reach
     from .actions import Launchers
-    from .importer import Importer, ImportJob
+    from .autopull import AutoPull, settings as auto_pull_settings
+    from .importer import WORKROOT, Importer, ImportJob
+    from .issue import Issues
     from .live import Live
     from .mirror import MirrorSync
     from .pullrequest import PullRequestError, PullRequests
     from .state import DashboardState
+    from .unity import UnityRefs
 except ImportError:  # 直接実行したとき: python host/dashboard/server.py
     from access import LOCAL, Reach
     from actions import Launchers
-    from importer import Importer, ImportJob
+    from autopull import AutoPull, settings as auto_pull_settings
+    from importer import WORKROOT, Importer, ImportJob
+    from issue import Issues
     from live import Live
     from mirror import MirrorSync
     from pullrequest import PullRequestError, PullRequests
     from state import DashboardState
+    from unity import UnityRefs
 
 
 STATIC = Path(__file__).with_name("static")
@@ -57,7 +63,7 @@ def send_pull_request(state: DashboardState, pulls: PullRequests | None) -> dict
 
 
 def send_draft_pull_request(pulls: PullRequests | None) -> dict:
-    """最後に緑になったモジュールまでを下書きの PR にする（loop-pr と同じ）。
+    """最後に緑になったモジュールまでを下書きの PR にする（swa-pr と同じ）。
 
     断られたら理由を返す。下書きは承認ではないので、判断の記録には残さない。
     """
@@ -71,7 +77,9 @@ def send_draft_pull_request(pulls: PullRequests | None) -> dict:
 
 def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token: str,
                 live: Live | None = None, pulls: PullRequests | None = None,
-                mirror: MirrorSync | None = None, imports: ImportJob | None = None):
+                mirror: MirrorSync | None = None, imports: ImportJob | None = None,
+                issues: Issues | None = None, workroot: Path = WORKROOT,
+                unity: UnityRefs | None = None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             print("dashboard: " + format % args)
@@ -109,7 +117,7 @@ def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token
             return reach.of(self.headers)
 
         def _authorized(self) -> bool:
-            return secrets.compare_digest(self.headers.get("X-Loop-Token", ""), token)
+            return secrets.compare_digest(self.headers.get("X-Swa-Token", ""), token)
 
         def do_GET(self) -> None:
             scope, user = self._caller()
@@ -141,13 +149,44 @@ def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token
                 return
             if path == "/api/pull":
                 self._json(mirror.status() if mirror is not None
-                           else {"error": "loop-pull is not configured"})
+                           else {"error": "swa-pull is not configured"})
                 return
             if path == "/api/import":
                 self._json(imports.status() if imports is not None
                            else {"error": "import is not configured"})
                 return
-            files = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
+            if path == "/api/unity":
+                # ホストのフォルダを読む。送るのと同じく、この機械の前でだけ。
+                try:
+                    if scope != LOCAL:
+                        raise ValueError("Unity references can only be handled at the machine itself")
+                    if unity is None:
+                        raise ValueError("Unity references are not configured")
+                    query = parse_qs(urlparse(self.path).query)
+                    self._json(unity.status(query.get("project", [""])[0]))
+                except ValueError as error:
+                    self._json({"error": str(error)})
+                return
+            if path in ("/api/issue", "/api/issue/current"):
+                # ホストの gh で GitHub を読む。取り込みと開始の下ごしらえなので、
+                # それと同じくこの機械の前でだけ。
+                try:
+                    if scope != LOCAL:
+                        raise ValueError("issues can only be read at the machine itself")
+                    if issues is None:
+                        raise ValueError("issues are not configured")
+                    if path == "/api/issue":
+                        query = parse_qs(urlparse(self.path).query)
+                        self._json({"issue": issues.read(query.get("url", [""])[0],
+                                                         query.get("number", [""])[0])})
+                    else:
+                        if live is None:
+                            raise ValueError("live view is not configured")
+                        self._json(issues.current(workroot, live.fetch()))
+                except ValueError as error:
+                    self._json({"error": str(error)})
+                return
+            files ={"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
             name = files.get(path)
             if name is None:
                 self.send_error(HTTPStatus.NOT_FOUND)
@@ -226,6 +265,16 @@ def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token
                         raise ValueError("choose one or more modules")
                     self._json({"message": live.reopen(modules)}, HTTPStatus.OK)
                     return
+                if path == "/api/auto":
+                    # Auto/Manual の切り替え。せきの承認がどこからでもよいのと同じく、
+                    # どこからでもよい。
+                    if live is None:
+                        raise ValueError("live view is not configured")
+                    mode = str(body.get("mode", ""))
+                    if mode not in ("manual", "auto"):
+                        raise ValueError("choose manual or auto")
+                    self._json({"message": live.set_auto(mode)}, HTTPStatus.ACCEPTED)
+                    return
                 if path == "/api/reset":
                     # 止まったモジュールのやり直しも、どこからでもよい。続行の前の一手で、
                     # 捨てるのはそのモジュールのコミットしていない作業だけだ。
@@ -233,6 +282,15 @@ def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token
                         raise ValueError("live view is not configured")
                     self._json({"message": live.reset_module(str(body.get("module", "")))},
                                HTTPStatus.OK)
+                    return
+                if path == "/api/rust-toolchain":
+                    # ツールチェーンを取りに行き、箱を書き換える。Unity の参照と同じく、この機械の前でだけ。
+                    if scope != LOCAL:
+                        raise ValueError("this can only be done at the machine itself")
+                    if live is None:
+                        raise ValueError("live view is not configured")
+                    self._json({"message": live.install_rust_toolchain(
+                        str(body.get("version", "")))}, HTTPStatus.ACCEPTED)
                     return
                 if path in ("/api/start", "/api/project", "/api/project/remove", "/api/model"):
                     # 走行の開始、プロジェクトの切り替えと削除、役のモデルの変更は、利用枠と箱の
@@ -244,23 +302,27 @@ def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token
                     if path == "/api/start":
                         message = live.start_loop(str(body.get("spec", "")),
                                                   str(body.get("language", "")),
-                                                  str(body.get("framework", "")))
+                                                  str(body.get("framework", "")),
+                                                  str(body.get("mode", "")),
+                                                  str(body.get("approval", "manual")))
                     elif path == "/api/project":
                         message = live.use_project(str(body.get("project", "")))
                     elif path == "/api/project/remove":
                         message = live.remove_project(str(body.get("project", "")))
                     else:
+                        subagent = body.get("subagent")
                         message = live.set_model(str(body.get("role", "")),
                                                  str(body.get("model", "")),
-                                                 str(body.get("effort", "")))
+                                                 str(body.get("effort", "")),
+                                                 None if subagent is None else str(subagent))
                     self._json({"message": message}, HTTPStatus.ACCEPTED)
                     return
                 if path == "/api/pull":
                     # ホストのディスクに書く。成果物の起動と同じく、この機械の前でだけ。
                     if scope != LOCAL:
-                        raise ValueError("loop-pull can only be started at the machine itself")
+                        raise ValueError("swa-pull can only be started at the machine itself")
                     if mirror is None:
-                        raise ValueError("loop-pull is not configured")
+                        raise ValueError("swa-pull is not configured")
                     self._json(mirror.start(), HTTPStatus.ACCEPTED)
                     return
                 if path == "/api/import":
@@ -271,6 +333,20 @@ def handler_for(state: DashboardState, launchers: Launchers, reach: Reach, token
                     if imports is None:
                         raise ValueError("import is not configured")
                     self._json(imports.start(body), HTTPStatus.ACCEPTED)
+                    return
+                if path in ("/api/unity/folder", "/api/unity/send"):
+                    # ホストのフォルダを覚え、ホストのスクリプトで箱の参照を置き換える。
+                    # 取り込みと同じく、この機械の前でだけ。
+                    if scope != LOCAL:
+                        raise ValueError(
+                            "Unity references can only be handled at the machine itself")
+                    if unity is None:
+                        raise ValueError("Unity references are not configured")
+                    if path == "/api/unity/folder":
+                        self._json(unity.remember(body.get("project"), body.get("folder")))
+                    else:
+                        self._json(unity.start(body.get("project"), body.get("dry_run") is True),
+                                   HTTPStatus.ACCEPTED)
                     return
                 if path == "/api/launch":
                     # プログラムの起動だけは、画面のある場所でしか意味が無い。
@@ -302,13 +378,19 @@ def main() -> int:
     token = secrets.token_urlsafe(32)
     state = DashboardState(args.project, args.data, args.mirrors)
     live = Live(args.config)
+    mirror = MirrorSync()
+    issues = Issues()
     server = ThreadingHTTPServer(
         ("127.0.0.1", args.port),
         handler_for(state, Launchers(args.config), Reach(args.config), token, live,
-                    PullRequests(state.project, state.mirrors / "projects"), MirrorSync(),
-                    ImportJob(Importer(live))),
+                    PullRequests(state.project, state.mirrors / "projects"), mirror,
+                    ImportJob(Importer(live, issues=issues)), issues,
+                    unity=UnityRefs(args.data)),
     )
-    print(f"Loop dashboard: http://127.0.0.1:{args.port}")
+    enabled, interval = auto_pull_settings(args.config)
+    if enabled:
+        AutoPull(live.fetch, mirror, interval).start()
+    print(f"SWA dashboard: http://127.0.0.1:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

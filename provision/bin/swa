@@ -1,0 +1,603 @@
+#!/usr/bin/env bash
+# 箱の操作をまとめたコマンド。保守ユーザーが流す。25-runner.sh が
+# /usr/local/bin/swa に置く。
+#
+# コマンドの一覧は usage() を参照。
+#
+# 走行は systemd の一時ユニット swa-run で、runner として動く。`sudo ... &` で裏に
+# 回すと、SSH が切れたときに sudo が受けた SIGHUP を中のコマンドへ中継し、走行が
+# 止まる。一時ユニットは SSH のセッションから切り離されている。ユニット名が1つ
+# なので二重には起動できず、止めるときは3役の呼び出しも含めてまとめて止まる。
+set -euo pipefail
+
+# SWA_ROOT はテストのためだけにある。走行は systemd のユニットで動き、呼んだ人の
+# 環境を受け継がないので、裏で走る側には効かない。
+SWA="${SWA_ROOT:-/srv/swa}"
+UNIT=swa-run
+LOGS=$SWA/logs
+# 人の受け渡し口。swa.py の HUMAN_SPEC、HUMAN_COMMENT、CRITIQUE_FOR_HUMAN。
+SPEC_IN=$SWA/human/in/spec
+COMMENT=$SWA/human/in/COMMENT.md
+CRITIQUE=$SWA/human/in/CRITIQUE.json
+PLAN=$SWA/project/plan
+STAGE=$PLAN/stage.json
+FAILURE=$PLAN/FAILURE.md
+ENGINE="${SWA_HOME:-/opt/swa}"
+PROJECT_SH="$ENGINE/provision/swa-project.sh"
+DASH_PY="$ENGINE/provision/swa_dash.py"
+SELF=/usr/local/bin/swa
+# ダッシュボードからのプロジェクトの切り替え。初めてのプロジェクトはプロビジョニングで
+# 数分かかるので、走行と同じく一時ユニットで裏に回す。
+SWITCH_UNIT=swa-switch
+SWITCH_LOG=$LOGS/switch.log
+ROLE_ENV=/etc/swa
+
+# 保守ユーザーのホームは 0700 で、runner はそこに cd できない（provision/README §3-14）。
+cd /tmp
+
+die() { echo "swa: $*" >&2; exit 1; }
+
+project_name() {
+  local name
+  name="$(cat "$SWA/projects/CURRENT" 2>/dev/null || true)"
+  echo "${name:-default}"
+}
+
+running() { systemctl is-active --quiet "$UNIT"; }
+
+switching() { systemctl is-active --quiet "$SWITCH_UNIT"; }
+
+latest_log() { echo "$LOGS/$(project_name)-latest.log"; }
+
+as_runner() { sudo -u runner "$@"; }
+
+# プロビジョニングに渡す保守ユーザー。外から sudo で呼ばれると `id -un` は root になり、
+# sudoers と sshd の許可が root 向けに書き換わる。sudo の元のユーザーを使い、それも
+# 分からなければ止める。
+admin_user() {
+  if [ "$(id -u)" -ne 0 ]; then
+    id -un
+  elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    echo "$SUDO_USER"
+  else
+    die "root では流せない。保守ユーザーとして sudo を付けずに流す"
+  fi
+}
+
+# ---- 裏で走る側。runner として動く ------------------------------------------
+
+# swa.py を1つ呼び、終了コードを返す。何を呼んだかをログに残す。
+step() {
+  echo
+  echo "--- swa.py $* ($(date '+%F %T'))"
+  python3 -u "$SWA/runner/swa.py" "$@"
+}
+
+# 行頭の `=== swa ` は、`swa status` と `swa now` が結果の行を探す目印。
+# 変えるときは両方を合わせる。
+finish() {
+  echo
+  echo "=== swa 終了 ($(date '+%F %T')): $2"
+  exit "$1"
+}
+
+# swa.py を1つ呼び、0 でなければ走行を終える。`what` は何をしていたか。
+# 利用枠と箱の故障は、設計を差し戻さずに止まったことを伝える。
+call() {
+  local what="$1" rc=0 hint=""
+  shift
+  step "$@" || rc=$?
+  # 詳細設計の下書きが検査に落ちると、docs/ には何も書かれない。承認する設計が無いので、
+  # 書き直させる入口を示す。
+  case "$rc:$what" in
+    2:詳細設計|2:詳細設計の書き直し) hint="。設計は書かれていない。'swa reject <コメント>' で書き直させる" ;;
+  esac
+  case "$rc" in
+    0) return 0 ;;
+    5) finish 5 "$what の途中で利用枠が尽きた。枠が戻ったら同じ操作をやり直す。途中のモジュールがあれば先に 'swa raw reset <モジュール>'" ;;
+    6) finish 6 "$what の途中で箱が書き込みを拒んだ。設計は差し戻していない。上の INFRA の行のパスの権限を直し、'swa raw reset <モジュール>' のあと 'swa continue'" ;;
+    7) finish 7 "$what の途中で箱のツールチェーンが通らなかった。設計は差し戻していない。上の TOOLCHAIN の行を読んで箱を直し、'swa raw reset <モジュール>' のあと 'swa continue'" ;;
+    *) finish "$rc" "$what が失敗した（終了コード $rc）。上の出力を読む$hint" ;;
+  esac
+}
+
+# 下流の残りを流す。止まって中段に戻ったら、そこはせきなので gate に渡す。
+run_all() {
+  local rc=0
+  step run --all || rc=$?
+  case "$rc" in
+    0) finish 0 "全モジュールが緑になった。最終確認の段にいる" ;;
+    2) gate "モジュールが下流で止まり、中段に戻った。$FAILURE を読み、直すモジュールを 'swa reopen <モジュール>...' で選ぶ" 2 ;;
+    5) finish 5 "利用枠が尽きた。枠が戻ったら 'swa continue'。途中のモジュールがあれば先に 'swa raw reset <モジュール>'" ;;
+    6) finish 6 "箱が書き込みを拒んだ。設計は差し戻していない。上の INFRA の行のパスの権限を直し、'swa raw reset <モジュール>' のあと 'swa continue'" ;;
+    7) finish 7 "箱のツールチェーンが通らなかった。設計は差し戻していない。上の TOOLCHAIN の行を読んで箱を直し、'swa raw reset <モジュール>' のあと 'swa continue'" ;;
+    *) finish "$rc" "run --all が止まった（終了コード $rc）。'swa status' を見る" ;;
+  esac
+}
+
+MIDSTREAM_GATE="詳細設計を書き、クリティックが読んだ。'swa findings' で指摘を見て、'swa approve' か 'swa reject <コメント>'"
+
+# せきに着いた。Manual なら、人にすることを $1 で伝えて止まる。終了コードは $2（既定 0）。
+# Auto なら、swa.py の auto advance が次の走行を決める。それを mode に入れ、by を auto に
+# して work の輪へ戻る。Auto/Manual は毎回読み直すので、走行の途中の切り替えが次の
+# せきから効く。
+gate() {
+  local message="$1" code="${2:-0}" out rc=0 next
+  echo
+  echo "--- swa.py auto advance ($(date '+%F %T'))"
+  out="$(python3 -u "$SWA/runner/swa.py" auto advance)" || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out"
+  [ "$rc" -eq 0 ] || finish "$rc" "Auto がせきを通せなかった（終了コード $rc）。上の出力を読む。$message"
+  next="${out##*$'\n'}"
+  case "$next" in
+    approve-basic|critique|redraft-modules|approve-modules|continue)
+      echo "--- Auto: $next"
+      mode="$next" by=auto ;;
+    stop) finish "$code" "Auto はここで人に渡した。理由は台帳の AUTO_STOP。$message" ;;
+    *)    finish "$code" "$message" ;;
+  esac
+}
+
+# 走行の本体。せきに着くと gate が止めるか、Auto なら次の走行を mode に入れて輪を回す。
+# by は段のコマンドを誰が流したか。人の操作で始まった最初の一回だけが human だ。
+work() {
+  local log="$1" mode="$2" by=human
+  shift 2
+  exec >>"$log" 2>&1
+  echo "=== swa $mode 開始 ($(date '+%F %T')) プロジェクト=$(project_name)"
+
+  while :; do
+    case "$mode" in
+      go)
+        local language="$1" framework="${2:-}" run_mode="${3:-}"
+        call "仕様書の取り込み" spec import
+        call "基本設計" basic draft --mode "$run_mode" \
+          ${language:+--language "$language"} ${framework:+--framework "$framework"}
+        gate "基本設計を書いた。docs/basic/ を読み、'swa approve' か 'swa reject <コメント>'" ;;
+      redraft-basic)
+        call "基本設計の書き直し" basic draft
+        gate "基本設計を書き直した。'swa approve' か 'swa reject <コメント>'" ;;
+      approve-basic)
+        call "基本設計の承認" basic approve --by "$by"
+        # Rust なら、基本設計のクレートをここで1回だけ取りに行く。ほかの言語では何もしない。
+        call "クレートの取得" crates fetch
+        call "詳細設計" modules draft --by "$by"
+        gate "$MIDSTREAM_GATE" ;;
+      redraft-modules)
+        call "詳細設計の書き直し" modules draft --by "$by"
+        gate "$MIDSTREAM_GATE" ;;
+      critique)
+        call "批評" modules critique
+        gate "$MIDSTREAM_GATE" ;;
+      approve-modules)
+        call "詳細設計の承認" modules approve --by "$by"
+        run_all ;;
+      continue)
+        run_all ;;
+      # Manual のせきで止まっているときに Auto に切り替えた。そのせきから続ける。
+      gate)
+        gate "Auto で通すせきが無い。'swa status' を見る" ;;
+      *) finish 2 "知らない走行: $mode" ;;
+    esac
+  done
+}
+
+# いまの段。plan/ は runner だけが読める。
+stage_now() {
+  as_runner python3 -c 'import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("stage") or "")
+except (OSError, ValueError):
+    print("")' "$STAGE"
+}
+
+# ---- 保守ユーザーが打つ側 ----------------------------------------------------
+
+start() {
+  local mode="$1" log
+  shift
+  running && die "もう走っている。追うなら 'swa log'、止めるなら 'swa stop'"
+  switching && die "プロジェクトを切り替えている。終わるのを待つ"
+  log="$LOGS/$(project_name)-$(date +%Y%m%d-%H%M%S).log"
+  as_runner touch "$log"
+  as_runner ln -sfn "$(basename "$log")" "$(latest_log)"
+  sudo systemd-run --quiet --collect --unit="$UNIT" \
+    --uid=runner --gid=runner --working-directory=/tmp \
+    "$SELF" __work "$log" "$mode" "$@"
+  echo "裏で走らせた。ログ: $log"
+  echo "追うなら 'swa log'、状態を見るなら 'swa status'"
+}
+
+# 人が書いた仕様書を受け渡し口に置き、上流を始める。ファイルはいくつでも渡せる。
+# モードは省けない。新規か既存かで、プランナーに求めるものと下流の単位が変わる。
+cmd_go() {
+  local language="" framework="" run_mode="" approval=manual f
+  local -a specs=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --language) [ $# -ge 2 ] || die "--language に値が無い"; language="$2"; shift 2 ;;
+      --framework) [ $# -ge 2 ] || die "--framework に値が無い"; framework="$2"; shift 2 ;;
+      --mode) [ $# -ge 2 ] || die "--mode に値が無い"; run_mode="$2"; shift 2 ;;
+      --approval) [ $# -ge 2 ] || die "--approval に値が無い"; approval="$2"; shift 2 ;;
+      -*) die "知らないオプション: $1" ;;
+      *) specs+=("$1"); shift ;;
+    esac
+  done
+  [ ${#specs[@]} -gt 0 ] || die "使い方: swa go <仕様書>... --mode <new|existing> [--approval <manual|auto>] [--language <言語>] [--framework <持ち込む先>]"
+  case "$run_mode" in
+    new|existing) ;;
+    "") die "--mode を選ぶ。新しいコードを作るなら new、既存のコードに手を入れるなら existing" ;;
+    *) die "知らないモード: $run_mode（new か existing）" ;;
+  esac
+  case "$approval" in
+    manual|auto) ;;
+    *) die "--approval は manual か auto: $approval" ;;
+  esac
+  for f in "${specs[@]}"; do
+    [ -f "$f" ] || die "ファイルが無い: $f"
+  done
+  [ -d "$(dirname "$SPEC_IN")" ] || die "$(dirname "$SPEC_IN") が無い。プロジェクトは作ってある？"
+  running && die "もう走っている。先に 'swa stop'"
+  # 言語は最初の基本設計で刻む。省いたら、最初だけ Python にし、後は段の言語のまま流す。
+  case "$(stage_now)" in
+    "") language="${language:-python}" ;;
+    upstream) ;;
+    *) die "上流はもう終わっている。仕様書を差し替えて作り直すなら、新しいプロジェクトで始める" ;;
+  esac
+
+  sudo rm -rf "$SPEC_IN"
+  sudo install -d -o root -g humanw -m 755 "$SPEC_IN"
+  for f in "${specs[@]}"; do
+    sudo install -o root -g humanw -m 644 "$f" "$SPEC_IN/$(basename "$f")"
+  done
+  echo "仕様書を置いた: $SPEC_IN"
+  as_runner python3 -u "$SWA/runner/swa.py" auto set "$approval"
+  start go "$language" "$framework" "$run_mode"
+}
+
+# Auto/Manual を切り替える。走っている走行は次のせきで読み直す。止まっているときに
+# Auto にしたら、上流と中段のせきは今から通す。下流の続きと最終確認は人が押す。
+# 値を省くと、いまの Auto/Manual と繰り返した回数を出す。
+cmd_auto() {
+  local value="${1:-}"
+  case "$value" in
+    "") as_runner python3 "$SWA/runner/swa.py" auto show; return ;;
+    manual|auto) ;;
+    *) die "使い方: swa auto [manual|auto]" ;;
+  esac
+  switching && die "プロジェクトを切り替えている。終わるのを待つ"
+  as_runner python3 -u "$SWA/runner/swa.py" auto set "$value"
+  [ "$value" = auto ] || return 0
+  running && return 0
+  case "$(stage_now)" in
+    upstream|midstream) start gate ;;
+  esac
+}
+
+# せきを開けて次の段へ流す。上流なら中段の詳細設計まで、中段なら下流の全モジュールまで。
+cmd_approve() {
+  case "$(stage_now)" in
+    upstream)  start approve-basic ;;
+    midstream) start approve-modules ;;
+    "")        die "まだ始まっていない。'swa go <仕様書>' から始める" ;;
+    *)         die "承認するせきに来ていない。'swa status' を見る" ;;
+  esac
+}
+
+# コメントを付けて、今の段の設計をプランナーに書き直させる。
+cmd_reject() {
+  local mode work
+  [ $# -gt 0 ] || die "使い方: swa reject <コメント>"
+  case "$(stage_now)" in
+    upstream)  mode=redraft-basic ;;
+    midstream) mode=redraft-modules ;;
+    *)         die "差し戻す設計が無い。下流のモジュールを直すなら 'swa reopen <モジュール>...'" ;;
+  esac
+  running && die "もう走っている。先に 'swa stop'"
+  work="$(mktemp)"
+  printf '%s\n' "$*" > "$work"
+  sudo install -o root -g humanw -m 644 "$work" "$COMMENT"
+  rm -f "$work"
+  echo "コメントを置いた: $COMMENT"
+  start "$mode"
+}
+
+# 下流で止まったあとや最終確認で、詳細設計を直すモジュールを選んで中段に戻す。
+cmd_reopen() {
+  [ $# -gt 0 ] || die "使い方: swa reopen <モジュール>..."
+  running && die "走っている間は戻せない。先に 'swa stop'"
+  switching && die "プロジェクトを切り替えている。終わるのを待つ"
+  as_runner python3 -u "$SWA/runner/swa.py" reopen "$@"
+  echo "次は 'swa reject <コメント>' で直させるか、そのまま 'swa approve'"
+}
+
+# 止まった走行を同じところから続ける。下流ならモジュールを流し、中段で批評が
+# 済んでいなければ批評だけをやり直す。
+cmd_continue() {
+  case "$(stage_now)" in
+    downstream) start continue ;;
+    midstream)  start critique ;;
+    "")         die "まだ始まっていない。'swa go <仕様書>' から始める" ;;
+    *)          die "続ける走行が無い。'swa status' を見る" ;;
+  esac
+}
+
+cmd_status() {
+  local log last
+  echo "プロジェクト: $(project_name)"
+  if running; then
+    echo "走行:         走っている"
+  else
+    echo "走行:         止まっている"
+  fi
+
+  log="$(latest_log)"
+  if [ -e "$log" ]; then
+    echo "ログ:         $(readlink -f "$log")"
+    last="$(grep -E '^=== swa ' "$log" | tail -n 1 || true)"
+    [ -z "$last" ] || echo "最後:         ${last#=== }"
+  fi
+
+  echo
+  as_runner python3 "$SWA/runner/swa.py" status || true
+  if as_runner test -f "$FAILURE"; then
+    echo
+    echo "--- $FAILURE（先頭20行）"
+    as_runner head -n 20 "$FAILURE"
+  fi
+
+  if as_runner test -f "$PLAN/ledger.jsonl"; then
+    echo
+    echo "--- 台帳（最後の5件）"
+    as_runner tail -n 5 "$PLAN/ledger.jsonl"
+  fi
+}
+
+# ランナーが書く now.json に、走っているかどうか、最後の結果、今の回のトークン数と
+# クリティックの指摘を足して1つの JSON にする。sudo を使わない。中身は swa_now.py。
+cmd_now() {
+  local active=false moving=false
+  running && active=true
+  switching && moving=true
+  python3 "$ENGINE/provision/swa_now.py" "$(project_name)" "$active" "$LOGS" "$moving"
+}
+
+# プロジェクトの切り替えを一時ユニットで裏に回す。出力は switch.log に書き、`swa now` が
+# 末尾を返す。root で動く（cmd_dash から呼ぶ）。
+switch_project() {
+  local name="$1" admin="$2"
+  running && die "走っている間は切り替えられない。先に止める"
+  switching && die "もう切り替えている"
+  : > "$SWITCH_LOG"
+  systemd-run --quiet --collect --unit="$SWITCH_UNIT" --working-directory=/tmp \
+    --setenv=ADMIN_USER="$admin" \
+    --property=StandardOutput="append:$SWITCH_LOG" \
+    --property=StandardError="append:$SWITCH_LOG" \
+    bash "$PROJECT_SH" use "$name"
+  echo "'$name' への切り替えを裏で始めた"
+}
+
+# 止まったモジュールの作業ツリーを最後の緑に戻す（'swa raw reset' と同じ）。走行中に戻すと、
+# 走っているモジュールのファイルを消すので断る。root で動く（cmd_dash から呼ぶ）。
+reset_step() {
+  local id="$1"
+  running && die "走っている間はやり直せない。先に止める"
+  switching && die "プロジェクトを切り替えている。終わるのを待つ"
+  as_runner python3 -u "$SWA/runner/swa.py" reset "$id"
+}
+
+# 取り込むプロジェクトの空の bare を用意する。root で動く（cmd_dash から呼ぶ）。
+# 柵の場所は空なら渡さず、swa-project.sh の既定に任せる。
+init_project() {
+  local name="$1" branch="$2" src="$3" tests="$4" admin="$5"
+  local -a args=(init "$name" --branch "$branch")
+  switching && die "ダッシュボードがプロジェクトを切り替えている。終わるのを待つ"
+  [ -z "$src" ] || args+=(--src "$src")
+  [ -z "$tests" ] || args+=(--tests "$tests")
+  ADMIN_USER="$admin" bash "$PROJECT_SH" "${args[@]}"
+}
+
+# プロジェクトをディレクトリごと消す。切り替えの途中なら、消す相手が今のプロジェクトに
+# なりかけているかもしれないので断る。root で動く（cmd_dash から呼ぶ）。
+remove_project() {
+  local name="$1" admin="$2"
+  switching && die "ダッシュボードがプロジェクトを切り替えている。終わるのを待つ"
+  ADMIN_USER="$admin" bash "$PROJECT_SH" remove "$name"
+}
+
+# Rust のツールチェーンの版を足す。rustup が取りに行くので数分かかる。走行と同じく一時
+# ユニットで裏に回し、出力は rust-toolchain.log に書く。ダッシュボードの「Rust」が
+# 終わったかと末尾を読む（swa_dash.py の rust_toolchains）。root で動く（cmd_dash から呼ぶ）。
+install_rust_toolchain() {
+  local version="$1" log="$LOGS/rust-toolchain.log"
+  running && die "走っている間は入れられない。先に止める"
+  switching && die "プロジェクトを切り替えている。終わるのを待つ"
+  systemctl is-active --quiet swa-rust-toolchain && die "もう入れている。終わるのを待つ"
+  : > "$log"
+  systemd-run --quiet --collect --unit=swa-rust-toolchain --working-directory=/tmp \
+    --property=StandardOutput="append:$log" --property=StandardError="append:$log" \
+    bash "$ENGINE/provision/38-rust.sh" toolchain "$version"
+  echo "Rust $version を裏で入れ始めた。数分かかる"
+}
+
+# ホストの swa-unity-refs が保守ユーザーのホームに scp した tar を、Unity の参照として
+# 置く。tar の中身は swa-project.sh が確かめる。root で動く（cmd_dash から呼ぶ）。
+place_unity_refs() {
+  local name="$1" admin="$2" tar
+  switching && die "ダッシュボードがプロジェクトを切り替えている。終わるのを待つ"
+  tar="$(getent passwd "$admin" | cut -d: -f6)/swa-unity-refs.tar"
+  [ -f "$tar" ] && [ ! -L "$tar" ] || die "tar が無い: $tar。ホストの swa-unity-refs が送る"
+  ADMIN_USER="$admin" bash "$PROJECT_SH" unity-refs "$name" "$tar"
+}
+
+# ホストのダッシュボードが流す入口。sudoers が保守ユーザーにこれだけをパスワード無しで
+# 許す（25-runner.sh）ので、root で動く。要求は標準入力の JSON 1つで、形と値は
+# swa_dash.py が確かめる。ここでは確かめ済みの行だけを使う。
+cmd_dash() {
+  local admin="${SUDO_USER:-}" work action
+  local -a req
+  [ "$(id -u)" -eq 0 ] || die "dash は 'sudo -n $SELF dash' で流す"
+  [ -n "$admin" ] && [ "$admin" != root ] || die "dash は保守ユーザーが sudo で流す"
+  work="$(mktemp -d)"
+  # パスは trap を仕掛けるときに埋め込む。EXIT で動くころには local はもう無い。
+  trap "rm -rf -- '$work'" EXIT
+  python3 "$DASH_PY" request "$work" > "$work/request"
+  mapfile -t req < "$work/request"
+  action="${req[0]:-}"
+  case "$action" in
+    settings) python3 "$DASH_PY" settings "$ROLE_ENV" ;;
+    design)   python3 "$DASH_PY" design "$SWA/project" ;;
+    model)    python3 "$DASH_PY" set-model "$ROLE_ENV" "${req[@]:1}" ;;
+    go)       cmd_go "$work/spec.md" --language "${req[1]}" --framework "${req[2]}" --mode "${req[3]}" \
+                --approval "${req[4]}" ;;
+    auto)     cmd_auto "${req[1]}" ;;
+    approve)  cmd_approve ;;
+    reject)   cmd_reject "$(cat "$work/comment.md")" ;;
+    reopen)   cmd_reopen "${req[@]:1}" ;;
+    continue) cmd_continue ;;
+    stop)     cmd_stop ;;
+    use)      switch_project "${req[1]}" "$admin" ;;
+    reset)    reset_step "${req[1]}" ;;
+    init)     init_project "${req[1]}" "${req[2]}" "${req[3]}" "${req[4]}" "$admin" ;;
+    remove)   remove_project "${req[1]}" "$admin" ;;
+    unity-refs) place_unity_refs "${req[1]}" "$admin" ;;
+    rust-toolchain) install_rust_toolchain "${req[1]}" ;;
+    *)        die "知らない操作: $action" ;;
+  esac
+}
+
+# 持ち込む先のライブラリの参照を置く。DXライブラリは箱で取れないので、人の手元の DxLib.h を
+# 受け取り、swa_refs.py が引ける形にして /srv/swa/refs/dxlib に置く。root のもので凍結する。
+cmd_refs() {
+  local refs=/srv/swa/refs work
+  case "${1:-}" in
+    dxlib)
+      [ $# -eq 2 ] || die "使い方: swa refs dxlib <DxLib.h>"
+      [ -f "$2" ] || die "ファイルが無い: $2"
+      running && die "走っている間は置き換えられない。先に 'swa stop'"
+      work="$(mktemp -d)"
+      cp "$2" "$work/DxLib.h"
+      sudo install -d -o root -g root -m 755 "$refs"
+      sudo rm -rf "$refs/dxlib.new"
+      sudo python3 "$ENGINE/provision/swa_refs.py" header "$work/DxLib.h" "$refs/dxlib.new" \
+        || { rm -rf "$work"; die "DxLib.h を読めなかった"; }
+      rm -rf "$work"
+      sudo rm -rf "$refs/dxlib"
+      sudo mv "$refs/dxlib.new" "$refs/dxlib"
+      sudo chown -R root:root "$refs/dxlib"
+      sudo chmod -R a+rX,go-w "$refs/dxlib"
+      echo "DxLib.h を $refs/dxlib に置いた。次の呼び出しからソルバーが引く" ;;
+    *) die "使い方: swa refs dxlib <DxLib.h>" ;;
+  esac
+}
+
+# クリティックの指摘を見せる。sudo を使わない。写しはグループ humanw が読める。
+# 中身は swa_findings.py。
+cmd_findings() {
+  case "${1:-show}" in
+    show) python3 "$ENGINE/provision/swa_findings.py" show "$CRITIQUE" ;;
+    *) die "使い方: swa findings [show]" ;;
+  esac
+}
+
+cmd_log() {
+  local log
+  log="$(latest_log)"
+  [ -e "$log" ] || die "プロジェクト '$(project_name)' のログはまだ無い"
+  tail -n 50 -F "$log"
+}
+
+cmd_stop() {
+  running || { echo "走っていない"; return 0; }
+  sudo systemctl stop "$UNIT"
+  echo "止めた。"
+  echo "途中のモジュールはそのまま残っている。'swa continue' の前に次を流す:"
+  echo "    swa raw reset <モジュール>"
+}
+
+# このリポジトリを pull し、プロビジョニングを流し直す。最後にプロビジョニングが通った
+# コミット（provision.sh が書く）が今のコミットと同じなら、--force が無い限り飛ばす。
+# プロビジョニングはこのファイル自身を置き直すので、exec で最後に渡す。bash はスクリプトを
+# 読みながら実行するため、置き直された後の行を読ませない。
+cmd_update() {
+  local force=false head admin
+  [ $# -le 1 ] || die "使い方: swa update [--force]"
+  case "${1:-}" in
+    "") ;;
+    --force) force=true ;;
+    *) die "使い方: swa update [--force]" ;;
+  esac
+  running && die "走っている間は更新できない。先に 'swa stop'"
+  switching && die "ダッシュボードがプロジェクトを切り替えている。終わるのを待つ"
+  sudo git -C "$ENGINE" pull --ff-only
+  # リポジトリは root のものなので、保守ユーザーの git は所有者の違いで断る。
+  head="$(sudo git -C "$ENGINE" rev-parse HEAD)"
+  if ! $force && [ "$head" = "$(cat "$ROLE_ENV/provisioned" 2>/dev/null || true)" ]; then
+    echo "このコミットはプロビジョニング済み。流し直すなら 'swa update --force'"
+    return 0
+  fi
+  admin="$(admin_user)"
+  exec sudo ADMIN_USER="$admin" bash "$ENGINE/provision/provision.sh"
+}
+
+usage() {
+  cat >&2 <<'EOF'
+使い方: swa <コマンド>
+
+  go <仕様書>... --mode <new|existing> [--approval <manual|auto>] [--language <言語>]
+     [--framework <持ち込む先>]
+                    仕様書を置き、プランナーに基本設計を書かせる。モードは new（新しい
+                    コードを作る）か existing（既存のコードに手を入れる）で、省けない。
+                    言語は python、typescript、csharp、cpp、rust
+                    --approval を省くと manual。持ち込む先を省くと言語の既定になる
+  auto [manual|auto]
+                    Auto/Manual を切り替える。Auto は上流と中段のせきと下流の失敗を
+                    人を待たずに通す。止まっているときに Auto にすると、今のせきから
+                    続ける。値を省くと、いまの Auto/Manual と繰り返した回数を出す
+  approve           せきを開ける。上流なら詳細設計と批評まで、中段なら全モジュールの
+                    実装までを裏で流す
+  reject <コメント> コメントを付けて、今の段の設計をプランナーに書き直させる
+  reopen <モジュール>...
+                    詳細設計を直すモジュールを選び、中段に戻す
+  continue          止まった走行を続ける。下流なら残りのモジュールを、中段なら批評を流す
+  status            プロジェクト、走っているか、段とモジュールの状態、台帳の末尾を出す
+  now               いまの作業を JSON で出す（ホストのダッシュボードが読む）
+  findings          クリティックの指摘を出す
+  refs dxlib <DxLib.h>
+                    DXライブラリのヘッダをソルバーが引ける参照として置く
+  log               走行ログを追う。Ctrl-C で抜けても走行は続く
+  stop              走行を止める
+  project <引数>    プロジェクトの一覧、切り替え、削除。'swa project' で使い方を出す
+  raw <引数>        swa.py をそのまま runner として前面で呼ぶ。'swa raw --help' で動詞の一覧
+  update [--force]  このリポジトリを pull し、プロビジョニングを流し直す。プロビジョニング済みの
+                    コミットなら、--force が無い限り飛ばす
+  dash            ホストのダッシュボードの入口。'sudo -n /usr/local/bin/swa dash' で流し、
+                    標準入力に要求の JSON を渡す
+EOF
+  exit 2
+}
+
+case "${1:-}" in
+  go)       shift; cmd_go "$@" ;;
+  approve)  cmd_approve ;;
+  reject)   shift; cmd_reject "$@" ;;
+  reopen)   shift; cmd_reopen "$@" ;;
+  continue) cmd_continue ;;
+  auto)     shift; cmd_auto "$@" ;;
+  status)   cmd_status ;;
+  now)      cmd_now ;;
+  findings) shift; cmd_findings "$@" ;;
+  refs)     shift; cmd_refs "$@" ;;
+  log)      cmd_log ;;
+  stop)     cmd_stop ;;
+  project)
+    shift
+    switching && die "ダッシュボードがプロジェクトを切り替えている。終わるのを待つ"
+    admin="$(admin_user)"
+    sudo ADMIN_USER="$admin" bash "$PROJECT_SH" "$@" ;;
+  raw)      shift; as_runner python3 -u "$SWA/runner/swa.py" "$@" ;;
+  update)   shift; cmd_update "$@" ;;
+  dash)    [ $# -eq 1 ] || usage; cmd_dash ;;
+  __work)   shift; work "$@" ;;
+  *)        usage ;;
+esac

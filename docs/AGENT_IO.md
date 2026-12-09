@@ -15,11 +15,25 @@
 
 | 役 | 起動 | ブリーフの置き場 | 書く場所 | ツール |
 |---|---|---|---|---|
-| planner | `planner-run` | `/srv/loop/planner/brief/plan.md` | `/srv/loop/planner/out/` | Read Write Edit Grep Glob |
-| critic | `critic-run` | `/srv/loop/critic/brief/modules.md` | `/srv/loop/critic/out/` | Read Write |
-| solver | `solver-run` → `solver-claude` | `/srv/loop/brief/<phase>.md` | `src/` と `tests/`（柵の場所） | Read Write Edit Grep Glob。Bash は禁止 |
+| planner | `planner-run` | `/srv/swa/planner/brief/plan.md` | `/srv/swa/planner/out/` | Read Write Edit Grep Glob |
+| critic | `critic-run` | `/srv/swa/critic/brief/modules.md` | `/srv/swa/critic/out/` | Read Write |
+| solver | `solver-run` → `solver-claude` | `/srv/swa/brief/<phase>.md` | `src/` と `tests/`（柵の場所） | Read Write Edit Grep Glob。Bash は禁止 |
 
 ブリーフは呼び出しのたびに上書きする。置き場に残るのは、役と位相ごとの最後の1回分になる。
+
+### サブエージェント
+
+`/etc/swa/<役>.env` の `SWA_SUBAGENT_MODEL` にモデルを書くと、そのモデルで動く助手を `--agents` で渡し、`Agent` ツールを足す。既定は `claude-haiku-5-5`。空なら渡さない。
+
+| 助手 | 渡す役 | ツール | 任せる仕事 |
+|---|---|---|---|
+| `scout` | planner、solver | Read Grep Glob | 既存のコードと参照を探し、パスと署名と短い抜粋だけを返す |
+| `editor` | solver | Read Write Edit Grep Glob | 中身の決まった書き換え。名前の変更、コードの移動、書き方を指定した定型 |
+
+- 探索で読んだファイルの中身は助手の文脈に入る。役の文脈には答えだけが戻る
+- 許すのは上の名前だけ。親のモデルを継ぐ組み込みの助手は呼べない
+- 助手は役と同じ uid で動く。書ける場所は役と変わらない
+- critic には渡さない
 
 ```mermaid
 flowchart LR
@@ -39,8 +53,8 @@ flowchart LR
 
 | 場面 | 関数 | ブリーフの中身 | 書く場所 |
 |---|---|---|---|
-| `basic draft` | `brief_basic` | 仕様書、`src/` を読めること、`environment_facts(short=True)`、人のコメント | `basic/` |
-| `modules draft` | `brief_modules` | 仕様書、基本設計、`src/` を読めること、`environment_facts(short=True)`、書き直してよいモジュール（差し戻しのとき）、コードの置き方、契約と受け入れ条件の書式、検査の一覧、人のコメント | `modules/`、`ac/` |
+| `basic draft` | `brief_basic` | 仕様書、リポジトリを読めること、`environment_facts(short=True)`、人のコメント。既存のモードでは、設計の前にコードを読むこと、仕様書が書いていない部分をコードから決めること、現状の構成、変更の範囲、守る規約、コードから決めたことの節 | `basic/` |
+| `modules draft` | `brief_modules` | 仕様書、基本設計、リポジトリを読めること、`environment_facts(short=True)`、書き直してよい単位（差し戻しのとき）、コードの置き方、契約と受け入れ条件の書式、検査の一覧、人のコメント。既存のモードでは変更の書き方 | `modules/`、`ac/`。既存のモードでは `changes/` も |
 
 ランナーは呼ぶ前に out/ を空にし、今の設計をそこへ写す。プランナーはそれを直接直す。書く場所の外のファイル、拡張子の違うファイル、シンボリックリンクは、ランナーが読まずに消す（`prune_planner_out`）。
 
@@ -58,7 +72,7 @@ flowchart LR
 
 出力は `FINDINGS.json` の1つ。ファイルが無いか読めなければ、ランナーは批評が起きなかったものとして止まる。指摘の `title` と `evidence` は日本語で書かせる。人が読むからだ。設計の名前は、元の言語のまま引かせる。
 
-指摘はプランナーに戻さない。ランナーは `plan/CRITIQUE.json` に設計のハッシュと一緒に書き、写しを `human/in/CRITIQUE.json` に置く。人は写しを `loop findings` で読む。書き直させたいことは、`loop reject` のコメントでプランナーに伝える。
+指摘はプランナーに戻さない。ランナーは `plan/CRITIQUE.json` に設計のハッシュと一緒に書き、写しを `human/in/CRITIQUE.json` に置く。人は写しを `swa findings` で読む。書き直させたいことは、`swa reject` のコメントでプランナーに伝える。
 
 ### environment_facts()
 
@@ -101,7 +115,7 @@ STUB は既存のメソッドの本体をスタブに差し替えるので、今
 
 ## 消費の記録
 
-`run_agent` は呼び出しごとに `USAGE` を台帳（`plan/ledger.jsonl`）に書く。中身は `claude -p --output-format json` が返す `usage` の全体、`cost_usd`、`duration_ms`、`turns`、モデル。
+`run_agent` は呼び出しごとに `USAGE` を台帳（`plan/ledger.jsonl`）に書く。中身は `claude -p --output-format json` が返す `usage` の全体、モデルごとの内訳（`model_usage`）、`cost_usd`、`duration_ms`、`turns`、モデル。
 
 画面とログには、同じ内容を1行で出す。
 
@@ -111,10 +125,13 @@ STUB は既存のメソッドの本体をスタブに差し替えるので、今
 
 | 項目 | 中身 |
 |---|---|
+| `model` | 使ったモデル。サブエージェントのモデルも並ぶ |
 | `in` | 入力、キャッシュ読み取り、キャッシュ書き込みの和 |
 | `out` | 出力 |
 | `read` | キャッシュ読み取り（`cache_read_input_tokens`） |
 | `write` | キャッシュ書き込み（`cache_creation_input_tokens`） |
+
+`modelUsage` がモデルごとのトークンの内訳を持つときは、4つの量をその和から出す。サブエージェントの分も入る。内訳が無いときは `usage` から出す。
 
 種類ごとの読み方は次のとおり。
 
@@ -158,6 +175,7 @@ C# で10ステップを全部緑にした回の、台帳とブリーフの実測
 
 ## 更新履歴
 
+- 2026/10/20: planner のブリーフにリポジトリを読めることと、既存のモードの節と変更の書き方を追加
 - 2026/09/28: 役どうしの受け渡しと、2026/09/27 の回の計測を追加
 - 2026/09/28: IMPL のブリーフに載せるファイルの今の中身を追加
 - 2026/09/28: critic と solver のブリーフの共通の先頭を追加
@@ -165,3 +183,5 @@ C# で10ステップを全部緑にした回の、台帳とブリーフの実測
 - 2026/09/30: IMPL のブリーフに載せるこのステップの前のコードとの差分を追加
 - 2026/09/30: solver のツールに Grep と Glob を追加
 - 2026/10/14: planner、critic、solver の受け渡しを3段（上流、中段、下流）の設計に変更
+- 2026/10/17: サブエージェントと、消費の記録のモデルごとの内訳を追加
+- 2026/10/18: コマンド、ファイル、パス、環境変数、git の remote の名前を `loop` から `swa` に変更

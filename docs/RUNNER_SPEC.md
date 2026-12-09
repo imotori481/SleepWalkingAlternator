@@ -13,17 +13,17 @@ BOOTSTRAP.md の 1-2 / 1-3 / 1-5 と書き込みの柵を、**文章ではなく
 
 | 主体 | 実体 | 実行場所 | 書けるもの | 見えるもの |
 |---|---|---|---|---|
-| プランナー | **Claude Code** | サンドボックス / `planner` ユーザー | `/srv/loop/planner/out` のみ | 仕様書、基本設計、詳細設計（ランナーが out/ に写したもの）、`src/` の既存のコード |
+| プランナー | **Claude Code** | サンドボックス / `planner` ユーザー | `/srv/swa/planner/out` のみ | 仕様書、基本設計、詳細設計（ランナーが out/ に写したもの）、`src/` の既存のコード |
 | ランナー | **このプログラム**（AI ではない） | サンドボックス / `runner` ユーザー | リポジトリ全体。git。sudo なし | すべて |
 | ソルバー | **Claude Code**（ファイルの読み書きのみ。差し替え可。§4-4-1） | サンドボックス / `solver` ユーザー | 柵の中だけ。コマンドは実行できない | ランナーが組み立てた1モジュール分のブリーフと `src/` |
-| クリティック | **Claude Code** | サンドボックス / `critic` ユーザー | `/srv/loop/critic/out` のみ | 仕様書、基本設計、詳細設計。受け入れ条件、コード、テストは読めない |
-| 人間 | 保守ユーザー | サンドボックスとホスト | `/srv/loop/human/in` の仕様書とコメント | すべて。各段の出口で承認するか差し戻す |
+| クリティック | **Claude Code** | サンドボックス / `critic` ユーザー | `/srv/swa/critic/out` のみ | 仕様書、基本設計、詳細設計。受け入れ条件、コード、テストは読めない |
+| 人間 | 保守ユーザー | サンドボックスとホスト | `/srv/swa/human/in` の仕様書とコメント | すべて。各段の出口で承認するか差し戻す |
 
 **AI でないのはランナーだけ**。ランナーは決まった手順を実行するだけなので、
 プログラムで書く。判断を AI に委ねると「まあ通ったことにする」が起こり得るが、
 関門の値打ちは**判断しないこと**にあるため。
 
-AI の3役は別々の uid で動き、資格情報も `/etc/loop/<役>.env` に分かれている。
+AI の3役は別々の uid で動き、資格情報も `/etc/swa/<役>.env` に分かれている。
 各ファイルはその役の uid だけが読める。ランナーは sudo を持たず、
 `/etc/sudoers.d/` にある役ごとの起動スクリプトへの例外でだけ他の uid を起こす。
 
@@ -87,12 +87,12 @@ solver  : uid 1002. sudo なし。SSH 鍵なし。sshd の AllowUsers に載せ�
           エージェント CLI の認証情報が入るため）。
 ```
 
-リポジトリは **`/srv/loop/` に置く。どの home にも置かない。**
+リポジトリは **`/srv/swa/` に置く。どの home にも置かない。**
 `/home/runner/project` にすると、solver が project に降りるために `/home/runner` に
 通過権限が必要になり、home を 700 にできなくなるため。
 
 ```text
-/srv/loop/
+/srv/swa/
   repo.git/         bare。runner が push、ホストが引く
   project/          ループが回る作業ツリー
   brief/            runner → solver の唯一の受け渡し口（§5）
@@ -102,7 +102,7 @@ solver  : uid 1002. sudo なし。SSH 鍵なし。sshd の AllowUsers に載せ�
   settings.json     走行の設定（§7-5。root 所有）
 ```
 
-`/srv/loop/project` 配下の権限（`X` = モジュールの位相により変化）:
+`/srv/swa/project` 配下の権限（`X` = モジュールの位相により変化）:
 
 | パス | 所有 | モード | solver から |
 |---|---|---|---|
@@ -116,10 +116,10 @@ solver  : uid 1002. sudo なし。SSH 鍵なし。sshd の AllowUsers に載せ�
 | `src/`（柵のコードの場所） | runner:solverw | 2775 | 書（§4-4 の経路チェックあり） |
 | `conftest.py`, `pytest.ini`, `pyproject.toml` | runner:runner | 644 | 読のみ（常時。**スティッキー依存** ── 下記） |
 | `.venv/` | runner:runner | 755 | 読・実行のみ、**書不可** |
-| `/srv/loop/brief/` | runner:solverw | 750 | 読のみ |
+| `/srv/swa/brief/` | runner:solverw | 750 | 読のみ |
 
-柵の2つのディレクトリの場所はプロジェクトごとに決まる。`/srv/loop/layout.json`（root 所有。
-`loop-project.sh` が今のプロジェクトのものへ向けるリンク）の `src` と `tests` で、無ければ
+柵の2つのディレクトリの場所はプロジェクトごとに決まる。`/srv/swa/layout.json`（root 所有。
+`swa-project.sh` が今のプロジェクトのものへ向けるリンク）の `src` と `tests` で、無ければ
 `src/` と `tests/`。Unity のプロジェクトはコードを `Assets/` の下に置く。この節と以降で
 `src/` と `tests/` と書くのは、柵のその2つの場所のこと。ランナーは起動時に一度だけ読み、
 壊れた値なら既定に戻らずに止まる。既定に戻ると、柵が黙って別の場所に開くからだ。
@@ -144,8 +144,11 @@ solver  : uid 1002. sudo なし。SSH 鍵なし。sshd の AllowUsers に載せ�
 runner が `brief/` に組み立てたその1モジュール分のブリーフだけ（§5）。
 これで「設計の全体や受け入れ条件を覗く」経路が権限レベルで存在しなくなる。
 
-planner は `src/` を ACL（`user:planner:r-x`、default 付き）で読めるが、書けない。根から
-`src/` までの道には `--x` だけを付け、`tests/` には何も付けない。critic は `src/` にも届かない。
+planner はリポジトリを ACL（`user:planner:r-x`）で読めるが、書けない。根の下のものには
+default も付け、後から作るファイルにも継がせる。`.git/`、`plan/`、`.runner/`、`docs/`、`ac/`、
+`.venv/`、`node_modules` には付けない。テストの柵は ACL を剥がし、根とテストの柵の祖先には
+default を付けない。ランナーが柵を作り直したとき、新しい柵が planner に開くのを防ぐためだ。
+critic は `src/` にも届かない。
 
 ソルバーは `solver` グループ経由で `src/` にのみ書き込む。
 テスト凍結（1-3）は **FREEZE 位相で `chown runner:runner tests/ && chmod -R a-w tests/`**
@@ -229,7 +232,7 @@ interop の binfmt ハンドラも `enabled=false` でも登録されたまま�
 （マウントテーブル、`/mnt/c` の中身、PATH、`/mnt/wslg` の有無、systemd、`loopback0`）。
 
 ホストとの受け渡しは git 経由（§2）。ホストから編集する場合は VS Code Remote-SSH で
-`maint` に繋ぐ（`loop-dev` コマンド）。ファイルを送り込むときは `/mnt/c` が無いので scp。
+`maint` に繋ぐ（`swa-dev` コマンド）。ファイルを送り込むときは `/mnt/c` が無いので scp。
 
 ### 1-5. スナップショットと git の役割分担
 
@@ -273,14 +276,14 @@ WSL2 の VM は **約60秒アイドルすると VM ごと停止する**。しか
 ホスト (Windows)                    WSL2 / Ubuntu-24.04
 ─────────────────                   ───────────────────
 人間
-  └ loop go / approve / reject / reopen（SSH）
-                                    /srv/loop/human/in ── 仕様書、コメント
+  └ swa go / approve / reject / reopen（SSH）
+                                    /srv/swa/human/in ── 仕様書、コメント
                                     │
                                     ▼
-                          /srv/loop/project ──── ランナーと3役
+                          /srv/swa/project ──── ランナーと3役
                                     │  段のコマンドと GREEN のたびに push
                                     ▼
-  写し        ◀──pull────  /srv/loop/repo.git (bare, runner 所有)
+  写し        ◀──pull────  /srv/swa/repo.git (bare, runner 所有)
   （ssh 127.0.0.1:2222, runner）
      │
      └ 下書きのプルリクエスト（ホストから。箱は GitHub に触れない）
@@ -311,12 +314,16 @@ WSL2 の VM は **約60秒アイドルすると VM ごと停止する**。しか
 | `downstream`（下流） | 実装 | ソルバー ⇄ VERIFY | 全モジュールが緑で `review` へ。止まれば `midstream` へ |
 | `review`（最終確認） | 下書きのプルリクエスト | 人間 | 承認はホストで行う。直すなら `reopen` で `midstream` へ |
 
+上流と中段の出口と、下流で止まったときの中段は、人が通すか Auto が通すかを選べる（§3-6）。
+最終確認はどちらでも人が通す。
+
 段は `plan/stage.json` に置く。
 
 | キー | 意味 |
 |---|---|
 | `stage` | 上の4つのどれか。無ければ始まっていない |
 | `language`、`framework` | コードの言語と持ち込む先。最初の `basic draft` で決まり、以後変わらない |
+| `mode` | 走行のモード。`new`（新しいコードを作る）か `existing`（既存のコードに手を入れる）。最初の `basic draft` で人が選び、以後変わらない。無ければ `new` として扱う |
 | `open` | 中段でプランナーが書き直してよいモジュール。`null` なら全部。`[]` は下流で止まった後で、人が直すモジュールを選ぶのを待っている |
 | `critiqued` | クリティックが読んだ設計のハッシュ。今の設計のハッシュと一致しなければ承認できない |
 
@@ -327,13 +334,33 @@ WSL2 の VM は **約60秒アイドルすると VM ごと停止する**。しか
 | コマンド | 段 | すること |
 |---|---|---|
 | `spec import` | どこでも | `human/in/spec/` のファイルを `docs/spec/` に写してコミットする。最初の取り込みで `upstream` を始める |
-| `basic draft [--language <言語>] [--framework <持ち込む先>]` | `upstream` | プランナーに基本設計を書かせる。言語は最初の1回で必須 |
-| `basic approve` | `upstream` | 基本設計の形（§6-2）を確かめ、`midstream` へ移す |
-| `modules draft` | `midstream` | プランナーに詳細設計と受け入れ条件を書かせ、続けて `modules critique` を流す。`open` が `[]` なら拒む |
+| `basic draft [--language <言語>] [--framework <持ち込む先>] [--mode <new\|existing>]` | `upstream` | プランナーに基本設計を書かせる。言語とモードは最初の1回で必須。刻んだモードと違うモードは拒む |
+| `basic approve [--by <human\|auto>]` | `upstream` | 基本設計の形（§6-2）を確かめ、`midstream` へ移す |
+| `modules draft [--by <human\|auto>]` | `midstream` | プランナーに詳細設計と受け入れ条件を書かせ、続けて `modules critique` を流す。`open` が `[]` なら拒む |
 | `modules critique` | `midstream` | クリティックに今の詳細設計を1回読ませる |
-| `modules approve` | `midstream` | 形とインターフェースの検査（§6）を通り、クリティックが今の設計を読んでいれば、下流の計画を作って `downstream` へ移す |
-| `reopen <モジュール>...` | `midstream`、`downstream`、`review` | 作業ツリーを最後のコミットに戻し、`midstream` に戻す。`open` を選んだモジュールにする |
-| `run <モジュール>`、`run --all` | `downstream` | モジュールを実装する（§3-5） |
+| `modules approve [--by <human\|auto>]` | `midstream` | 形とインターフェースの検査（§6）を通り、クリティックが今の設計を読んでいれば、下流の計画を作って `downstream` へ移す |
+| `reopen <単位>... [--by <human\|auto>]` | `midstream`、`downstream`、`review` | 作業ツリーを最後のコミットに戻し、`midstream` に戻す。`open` を選んだ単位にする。変更は `changes/<名前>` で指す |
+| `run <単位>`、`run --all` | `downstream` | 単位を実装する（§3-5） |
+| `auto set <manual\|auto>`、`auto show`、`auto advance` | どこでも | Auto/Manual を切り替える、出す、せきで次の走行を決める（§3-6） |
+
+`--by` は段のコマンドを誰が流したか。既定は `human` で、Auto が流すときは `auto`。台帳の
+`BASIC_APPROVE`、`MODULES_DRAFT`、`MODULES_APPROVE`、`SENT_BACK` に `by` として残る。
+
+### 3-2-1. モードと下流の単位
+
+下流の単位はモジュールと変更の2種類。どちらを使えるかはモードで決まる。
+
+| モード | 単位 | ランナーが確かめること |
+|---|---|---|
+| `new` | モジュールだけ | 変更の設計が無い |
+| `existing` | モジュールと変更 | モジュールのファイルが HEAD に無い。変更が触るファイルが HEAD にある |
+
+- モジュールは新しいファイル1つ。契約からスタブを作り、それに対して Red を取る
+- 変更は変える振る舞い1つで、触る既存のファイルをすべて持つ。1つのファイルを複数の変更が
+  触ってよい。署名が変わる名前が無ければスタブを作らず、HEAD のコードに対して Red を取る
+- 既存のモードでは、どの単位にするかをプランナーが基本設計の `## 変更の範囲` で決める
+- 単位の id は、モジュールなら `src/` の下のパスから拡張子を落としたもの、変更なら
+  `changes/<名前>`。台帳、`reopen`、ダッシュボードは同じ id で扱う
 
 人のコメントは `human/in/COMMENT.md` に置く。`basic draft` と `modules draft` はそれを
 ブリーフの「What the human said about the last version」に載せ、書いた設計が検査を
@@ -346,13 +373,14 @@ WSL2 の VM は **約60秒アイドルすると VM ごと停止する**。しか
 
 ### 3-3. プランナーの経路
 
-プランナーは `planner/out/` の下の `basic/`、`modules/`、`ac/` に書く。ランナーは呼ぶ前に
-out/ を空にし、今の文書をそこへ写して置く。どの部分を置くかが、プランナーの書ける範囲だ。
+プランナーは `planner/out/` の下の `basic/`、`modules/`、`changes/`、`ac/` に書く。ランナーは
+呼ぶ前に out/ を空にし、今の文書をそこへ写して置く。どの部分を置くかが、プランナーの書ける
+範囲だ。
 
 | コマンド | 置く部分 |
 |---|---|
 | `basic draft` | `basic/` |
-| `modules draft` | `modules/`、`ac/` |
+| `modules draft` | `modules/`、`ac/`。既存のモードでは `changes/` も |
 
 呼び出しの後、ランナーは次を順に行う。
 
@@ -361,13 +389,20 @@ out/ を空にし、今の文書をそこへ写して置く。どの部分を置
 3. 通れば `docs/` と `ac/` に戻してコミットする。落ちれば、消したものと検査の判定を
    そのまま次のブリーフに載せて呼び直す。上限は `limits.revisions` 回（既定 3）
 
-差し戻し（`open` がモジュールの一覧）のときは、指定外のモジュールの詳細設計と受け入れ
-条件が1字でも変わっていれば拒む。モジュールの追加と削除も拒む。基本設計は中段では
-置かないので変えられない。
+差し戻し（`open` が単位の一覧）のときは、指定外の単位の詳細設計と受け入れ条件が1字でも
+変わっていれば拒む。単位の追加と削除も拒む。基本設計は中段では置かないので変えられない。
 
-プランナーは `src/` を ACL で読めるが、書けない（`40-perms.sh`）。テストには届かない。
-ブリーフは既存のコードの宣言を引数と戻り値の型を外した短い形で渡す。requires の行は
-名前で突き合わせ、ソルバーには HEAD の署名を渡すので、プランナーに型は要らない。
+プランナーはリポジトリを ACL で読めるが、書けない（`40-perms.sh`）。届かないのはテストの柵、
+`.git/`、`plan/`、`.runner/`、`docs/`、`ac/`、凍結したツールチェーン。ブリーフは既存の
+コードの宣言を引数と戻り値の型を外した短い形で渡す。requires の行は名前で突き合わせ、
+ソルバーには HEAD の署名を渡すので、プランナーに型は要らない。
+
+既存のモードでは、ブリーフが設計の前に既存のコードを読ませ、広い探索を scout に回させる。
+仕様書はしたいことだけでよい。仕様書が書いていない部分は、プランナーがコードを読んで決める。
+仕様書もコードも決めないものは、動く最小の選択を取り、推測と明示する。決めたことは基本設計の
+`## コードから決めたこと` に並べ、人は基本設計の承認でそれを読む。中段のプランナーと
+クリティックは、この節を仕様書の続きとして扱う。
+ソルバーのブリーフも、書く前に隣のファイルと呼ぶ既存のコードを読ませる。
 
 ### 3-4. クリティック
 
@@ -387,8 +422,8 @@ out/ を空にし、今の文書をそこへ写して置く。どの部分を置
 「何も見つからなかった」という答えだ。
 
 指摘はプランナーに戻さない。`plan/CRITIQUE.json` に設計のハッシュと一緒に書いてコミットし、
-写しを `human/in/CRITIQUE.json` に置く。プランナーに書き直させるかは人が決め、コメントで
-伝える。
+写しを `human/in/CRITIQUE.json` に置く。Manual では、プランナーに書き直させるかを人が決め、
+コメントで伝える。Auto では、指摘をコメントにして書き直させる（§3-6）。
 
 ### 3-5. モジュールの位相
 
@@ -424,11 +459,112 @@ out/ を空にし、今の文書をそこへ写して置く。どの部分を置
 **位相ごとにソルバーの呼び出しを分ける**のは、テストを書く文脈と実装を書く文脈を
 混ぜないため。受け入れ条件は TEST_WRITE のブリーフにだけ載せる。
 
+変更も同じ位相を通る。違うのは STUB だけだ。署名の変わる名前が無い変更はスタブを作らず、
+RED_GATE は HEAD のコードに対してテストを走らせる。署名の変わる名前があれば、その名前だけを
+§5-3 と同じ形で差し替える。テストのファイルは単位ごとに1つで、統合テストのファイルを分けない。
+
 統合テストは、モジュールを依存先の実物と一緒に動かすテストだ。依存先は依存の順で
 先に緑になっているので、統合テストは代役を使わずに書ける。VERIFY はスイート全体を
 走らせるので、緑のモジュールどうしの統合も毎回確かめる。
 
 ---
+
+### 3-6. Auto/Manual
+
+せきを誰が通すかの切り替え。モード（§3-2-1）とは別に選び、組み合わせて使う。
+
+| 値 | せきですること |
+|---|---|
+| `manual` | 人が承認か差し戻しを押すまで止まる。下流で止まれば、人が直すモジュールを選ぶ |
+| `auto` | ランナーの関門が通る限り、人を待たずに次の段へ進む。最終確認は人に残す |
+
+値は `human/in/AUTO.json` の `{"mode": ...}` に置き、段には刻まない。走行の途中でも切り替えられ、
+走っている走行は次のせきで読み直す。置かれていないか読めなければ `manual`。書くのは
+`auto set` で、台帳に `AUTO_MODE` を残す。
+
+走行（`swa` の `work`）は、せきに着くたびに `auto advance` を呼ぶ。`auto advance` は次に流す
+走行の名前を最後の行に出し、`work` はそれを流す。
+
+| 段 | `auto advance` がすること | 出す名前 |
+|---|---|---|
+| `upstream` | 基本設計があれば承認へ。無ければ止める | `approve-basic` か `stop` |
+| `midstream`（`open` が `[]`） | 最後の `FAILED` のモジュールを `reopen --by auto` で戻し、`plan/FAILURE.md` をコメントに置く。同じモジュールを戻した回数が上限に達していれば止める | `redraft-modules` か `stop` |
+| `midstream` | 設計が検査に落ちていれば止める。クリティックが今の設計を読んでいなければ批評へ。指摘があり、書き直しの回数が上限に達していなければ、指摘をコメントに置く。上限に達していれば、残った指摘を台帳に `AUTO_FINDINGS_LEFT` で残して承認へ | `stop`、`critique`、`redraft-modules`、`approve-modules` |
+| `downstream` | 残りを流す | `continue` |
+| `review`、始まっていない | 人に渡す | `stop` |
+
+Manual なら `manual` を出し、`work` は今までどおり止まる。止めるときは台帳に `AUTO_STOP` を
+残す。関門は人のときと同じコマンドが確かめるので、検査に落ちれば Auto でも止まる。
+
+上限は `AUTO_LIMITS` で、書き直しが2回、同じモジュールを中段に戻すのが2回。クリティックは
+何度読ませても指摘を出すので、書き直しの上限の後は止めずに承認する。回数は台帳から数える。
+
+- 書き直しは `AUTO_REDRAFT` を数え、`BASIC_APPROVE`、`MODULES_APPROVE`、`SENT_BACK` で
+  数え直す
+- 中段に戻した回数は `AUTO_REOPEN` を止まったモジュールごとに数える
+- `by` が `human` の記録があれば、どちらも数え直す
+
+Auto が置くコメントは、人の差し戻しと同じ `human/in/COMMENT.md` に置く。
+
+### 3-7. Rust
+
+Rust の計画は、ライブラリのクレートを cargo-nextest の結合テストで確かめる。
+
+| もの | 決まり |
+|---|---|
+| クレートの置き場 | コードの柵の親（`src` なら根）。テストの柵はその隣の `tests` でなければ、`basic draft` が拒む |
+| モジュール | `src/` の下の `.rs` 1つ。パスは snake_case で、`lib`、`main`、`mod`、`bin/` の下は使えない |
+| テストのファイル | `tests/` の直下の `.rs` 1つが1つのテストのバイナリ。単体は `<パス>.rs`、統合は `<パス>_integration.rs`（kernel では `<パス>_qemu.rs`）。パスの `/` は `_` |
+| 契約 | 型（`pub struct Board { ... }`）、メソッド（`pub fn Board::score(&self) -> u32`）、自由関数、`const` / `static` |
+| スタブ | ソルバーが書く。関数とメソッドの本体は `unimplemented!("__stub__")` だけ |
+| テストのコマンド | `cargo nextest run --offline --locked --profile swa --test <バイナリ>...`。junit は作業ツリーの外 |
+
+失敗の種類は junit の panic の文から読む（`rust_failure_kind`）。
+
+| panic | 種類 | 赤 |
+|---|---|---|
+| `not implemented: __stub__` | `StubNotImplemented` | はい |
+| `assertion ... failed`、テストのファイルで起きたほかの panic | `AssertionFailure` | はい |
+| `index out of bounds`、`Option::unwrap()` / `Result::unwrap()` | `IndexOutOfBounds`、`UnwrapNone`、`UnwrapErr` | いいえ。テストの書き手が直せる |
+| コードの側で起きたほかの panic | `Panic` | いいえ |
+
+コンパイルの失敗は rustc の `error[...]` と `-->` の行から、落ちたファイルを読む。
+
+ランナーが書くもの。どれもソルバーの書き込みとしては数えない（`rust_runner_owned`）。
+
+- クレートの根 `src/lib.rs` と各ディレクトリの `mod.rs`（または隣の `<名前>.rs`）の `pub mod` の行。`// swa:mods begin` と `// swa:mods end` の区画の中だけを書き、区画の外にすでにある `mod` の行は書かない。テストを走らせる前と、ソルバーの位相の後に、柵の中のファイルから書き直す
+- 新規のモードの `Cargo.toml` と `rust-toolchain.toml`。`Cargo.toml` の依存は基本設計の `## 使うクレート` から書く。既存のモードでは、リポジトリの `Cargo.toml` の `[dependencies]` に無いクレートだけを書き足す
+- kernel の `tests/swa_qemu/mod.rs`
+
+クレートは `basic approve` の後に `crates fetch` で1回だけ取りに行く。ランナーが `Cargo.toml` を書き、
+root の `swa-fetch-crates` が `cargo vendor` で `/srv/swa/rust-vendor/<プロジェクト>` に置き、`Cargo.lock` を
+書き戻す。ランナーはそれをコミットする。その後のビルドとテストは `--offline --locked` で、
+ソースの置き換え（`source.crates-io.replace-with`）でその置き場だけを見る。`Cargo.lock` が無いまま
+テストを走らせようとすると、設計を差し戻さずに止まる（終了コード 7）。
+
+既存のモードでは、リポジトリの `rust-toolchain.toml`（か `rust-toolchain`）が名指す版が箱に無ければ、
+`basic draft` が拒む。`[package]` の無い `Cargo.toml`（複数のクレートのワークスペース）も拒む。
+
+#### 持ち込む先 kernel
+
+QEMU の上で起動する x86_64 のカーネル。新規のモードだけ。ツールチェーンは nightly で、
+`rust-toolchain.toml` に `rust-src`、`llvm-tools`、`x86_64-unknown-none` を書く。`Cargo.toml` には
+`bootloader_api` 0.11、`x86_64` 0.15、`uart_16550` 0.3、QEMU のテストごとの `harness = false` の
+`[[test]]`、`panic = "abort"` を足す。クレートの根は `#![cfg_attr(not(test), no_std)]` で始める。
+
+受け入れ条件の `kind` でテストの層が決まる。
+
+| kind | ファイル | 走らせ方 |
+|---|---|---|
+| `unit` | `tests/<パス>.rs` | ホストで nextest |
+| `integration` | `tests/<パス>_qemu.rs` | `x86_64-unknown-none` でカーネルとして組み、swa-imager で BIOS のイメージにし、QEMU で起動する |
+
+QEMU のテストは1回の起動で1つだけ走らせる。panic は巻き戻せず、1つが落ちると後のテストが判定を出せない。
+どのテストかは QEMU の `-fw_cfg name=opt/swa/test,string=<番号>` で渡し、`list` なら名前を並べて抜ける。
+ランナーが書く `tests/swa_qemu/mod.rs` が、COM1 に `swa-test <名前> ok` か
+`swa-test <名前> failed at <ファイル>:<行>:<桁>: <panic の文>` を書き、`isa-debug-exit`（`iobase=0xf4`）で抜ける。
+QEMU の終了コードは、通れば 33、落ちれば 35。1回の起動は 60 秒で打ち切り、判定の無い起動はエラーにする。
+結果は nextest と同じ形の testsuite にし、ホストのテストの junit と合わせて読む。
 
 ## 4. 関門の判定条件
 
@@ -494,6 +630,10 @@ vitest は**テストファイルごとに1つ**書く。VERIFY は `tests/` 全
 スタブが**どの正解とも一致しない値**を返すかどうかで決まる。したがって STUB のブリーフは
 「型が合っていて間違った値」では不十分で、**目立つ番兵値**を明示的に要求しなければならない
 （§5-1）。空・ゼロ・既定値・引数そのままは、いずれもどこかの入力に対する正解なので禁止する。
+
+**スタブの無い変更では、R4 と R5 は HEAD のコードに対して効く。** R4 は、今のコードがすでに
+満たす条件を止める。R5 は、名前の打ち間違いや呼び方の誤りで落ちたテストを赤と認めない。
+赤と認めるのは、今のコードを正しく呼び、値だけが新しい振る舞いと違うテストだ。
 
 不合格時の扱い:
 - テストファイルがコンパイルできない → コンパイラの出力を載せて TEST_WRITE をやり直させる
@@ -622,7 +762,7 @@ skip で止まった場合はソルバーへのフィードバックに**走ら�
 出費ではなく、次に起きる2つのことのうち安い方。
 
 ランナーが渡すのは**バックエンドの名前だけで、コマンドではない**。名前から実体への
-対応は root 所有の `bin/solver-run` が持ち（`/srv/loop/bin/solver-<name>`、root 所有
+対応は root 所有の `bin/solver-run` が持ち（`/srv/swa/bin/solver-<name>`、root 所有
 0755、引数は `<brief> <seconds>`）、ランナーはバックエンドを**追加できず**、sudo を
 持つ人間が既に置いたものを指名できるだけ。名前は `[a-z0-9]+` で検査する ── パスに
 埋め込まれるため。走ったバックエンド名は台帳の `ADOPT` / `VERIFY` に
@@ -630,7 +770,7 @@ skip で止まった場合はソルバーへのフィードバックに**走ら�
 
 | 名前 | 実体 | コマンドの実行 | 資格情報 |
 |---|---|---|---|
-| `claude` | `solver-claude`（Claude Code。`Read` `Write` `Edit` のみ） | できない | `/etc/loop/solver.env` |
+| `claude` | `solver-claude`（Claude Code。`Read` `Write` `Edit` のみ） | できない | `/etc/swa/solver.env` |
 | `local` | `solver-local`（ローカルの llama.cpp サーバ。`docs/LOCAL_SOLVER.md`） | できない | 無い |
 | `codex` | `solver-run` 自身が起動する Codex CLI | サンドボックスの中でできる | `/home/solver/.codex` |
 
@@ -654,7 +794,7 @@ git tag -f module-<id の / を -- に替えたもの>
 `contracts.provides` を `.runner/contracts/<id>.json` に確定保存。以降のモジュールは
 **この確定済み contracts のみ**を参照する。
 
-続けて `origin`（`/srv/loop/repo.git`）へ push する（`publish()`。段のコマンドのコミットの後にも
+続けて `origin`（`/srv/swa/repo.git`）へ push する（`publish()`。段のコマンドのコミットの後にも
 同じことをする）。狙いは、緑になったモジュールを `reset` / `clean` の射程から外すこと。
 
 **push の失敗はモジュールを落とさない。** 緑の根拠はテストが通ったことであって、
@@ -664,7 +804,7 @@ non-fast-forward は**この仕様が知らない何かが起きた印**であ�
 タグだけは `tag -f` で動きうるので force で押す。
 
 `repo.git` は同じ VHDX の中にあるので、**これはバックアップではない**。
-ディスクごと失う場合に備える複製はホストが SSH で引く（`host/loop-pull.cmd`）。
+ディスクごと失う場合に備える複製はホストが SSH で引く（`host/swa-pull.cmd`）。
 **押すのではなく引く**のは、外に届く認証情報をサンドボックス内に置かないため。
 
 最後のモジュールの後は `ALL_GREEN` と設計のハッシュを台帳に書き、段を `review` に移して
@@ -707,6 +847,7 @@ XML ではあるが報告ではない）。**読めないものは常に error �
 |---|---|
 | システムの目的 | 基本設計仕様書の `## 概要` の節 |
 | コードの置き方 | 言語と持ち込む先の `layout_note` |
+| コメントの言語 | `COMMENTS_NOTE`。コメントは日本語で、名前は英語で書く |
 | 自分のモジュールの設計 | 自分の詳細設計仕様書（契約のブロックを除く） |
 | 依存先の振る舞い | 依存先の詳細設計仕様書の `## 振る舞い` の節 |
 | 依存先の署名 | 緑になったときに確定した契約（`.runner/contracts/<id>.json`）と、requires が名指しした既存のコードの HEAD の宣言 |
@@ -765,8 +906,10 @@ TEST_WRITE と IMPL のブリーフは同じ本文（`solver_material`）で始�
   `throw new System.NotImplementedException("__stub__");` にし、フィールドと自動プロパティは
   宣言のまま残す。bool には誤った値が無く、文字列をキャストして押し込む手は
   `InvalidCastException` になる（実測）。R5 はこの印の付いた例外（`StubNotImplemented`）と
-  アサーションだけを赤と認め、印の無い `NotImplementedException` は拒む。名前空間は柵の中の
-  フォルダから作り、ほかのフォルダの型は `using` で持ち込む。契約に Unity の型が現れ、Unity の
+  アサーションだけを赤と認め、印の無い `NotImplementedException` は拒む。新しいファイルの
+  名前空間は、同じフォルダの既存の .cs がいちばん多く使うものにする（各ファイルの最初の型の
+  名前空間で数える。名前空間を持たないファイルが多ければグローバル）。数えるファイルが無いか
+  票が並べば、柵の中のフォルダから作る。ほかの名前空間の型は `using` で持ち込む。契約に Unity の型が現れ、Unity の
   参照があれば `using UnityEngine;` を足す。TEST_WRITE のブリーフは、スタブのフィールドが既定値
   （参照型なら null）であることを伝え、使う前に `Assert.IsNotNull` を置かせる
 - **C# の入れ子の型もランナーが書く。** 契約の `class Board.Cursor` と `int Board.Cursor.Position` は、
@@ -845,15 +988,22 @@ docs/
   modules/     # 詳細設計仕様書。中段の成果物
     <dir>/
       <name>.md   # src/<dir>/<name>.<ext> のモジュール
+  changes/     # 変更の詳細設計仕様書。既存のモードの中段の成果物
+    <name>.md     # 変更 changes/<name>
 ac/
   <dir>/
     <name>.json   # そのモジュールの受け入れ条件。コミットしない
+  changes/
+    <name>.json   # その変更の受け入れ条件。コミットしない
 ```
 
 - `docs/` の中身は日本語で書き、人間が読む。ランナーが読むのは節の区切りと契約のブロックだけで、
   文の中身は判断しない
 - モジュールは1ファイルを単位とする。モジュールの id は `src/` の下のパスから拡張子を
-  落としたもの（`game/board`）。使える文字は英数字、`_`、`-` で、`/` で区切る
+  落としたもの（`game/board`）。使える文字は英数字、`_`、`-` で、`/` で区切る。`changes/` で
+  始まる id は変更のために取ってあり、モジュールには使えない
+- 変更の名前は英字で始まり、英数字と `_` だけでできた1語（`ScoreBonus`）。テストのファイル名に
+  なり、C# ではクラス名、C++ ではスイート名になる
 - C++ はヘッダとソース（`.h` と `.cpp`）の対で1モジュール、1つの詳細設計仕様書にする
 - 振る舞いの無い型（構造体、列挙、データだけのクラス）は単独のモジュールにしない。
   使うモジュールに含めるか、共有の型のモジュールにまとめる
@@ -865,6 +1015,15 @@ ac/
   書き、具体的な値は書かない。すべてのモジュールのソルバーがこの節を受け取るので、値を書くと
   モジュールの設計と競合する
 - 各ファイルの本文（見出しを除く）が日本語で書かれている
+- 既存のモードでは、`## 現状の構成`、`## 変更の範囲`、`## 守る規約`、`## コードから決めたこと` の節もちょうど1つずつある
+- Rust では、`## 使うクレート` の節を置ける（§3-7）。置くなら1つで、中に ` ```toml crates ` のブロックが1つある
+
+| 節 | 中身 |
+|---|---|
+| `## 現状の構成` | 変更が触るコードの今の構成。ファイル、責務、呼び合い方。コードから読んだもの |
+| `## 変更の範囲` | 変えるもの、足すもの、触らないもの。単位ごとにモジュールか変更かを決める |
+| `## 守る規約` | 既存のコードが従う命名、層の分け方、エラーの扱い、使うべき既存の補助。概要と一緒に全単位のソルバーに渡す |
+| `## コードから決めたこと` | 仕様書が決めず、プランナーがコードから決めたこと。1行に1つ、決めたことと根拠のファイル。仕様書もコードも決めないものは推測と明示する。仕様書がすべてを決めていればそう書く |
 
 ### 6-3. 詳細設計仕様書の形
 
@@ -896,6 +1055,25 @@ ac/
 | C# | `static int Board.Score(Board board)` | `Board.Score` |
 | C++ | `int Board::score() const` | `Board::score` |
 
+### 6-3-1. 変更の詳細設計仕様書の形
+
+節と日本語の決まりはモジュールと同じ。`## 振る舞い` には、どの振る舞いを今からどう変えるかを
+書く。契約の行は次のどれか。
+
+```json
+{"edits": "<パス>"}
+{"provides": "<署名>", "in": "<パス>"}
+{"requires": "<署名>", "from": "<パス>"}
+```
+
+- `edits` は触る既存のファイルを1行に1つ挙げる。`<パス>` は `src/` の下のパスから拡張子を
+  落としたもの。少なくとも1行あり、どれも HEAD にある。HEAD に無ければ、エラー文に探した
+  パスと、HEAD にある同じ名前のファイルを載せる
+- `provides` は署名が変わる名前と新しく足す名前だけを挙げ、`in` で置くファイルを言う。
+  `in` は `edits` のどれか。署名の変わらない名前は挙げない
+- 変更が置く名前をほかの単位が使うときは、`from` にそのファイルを書き、変更の provides の
+  行のとおりに写す。`from` に変更の id は書けない
+
 ### 6-4. 受け入れ条件の形
 
 ```json
@@ -905,7 +1083,9 @@ ac/
 ```
 
 - 1件はちょうど `case`、`kind`、`given`、`then` の4つの空でない文字列を持つ
-- `case` は `normal`、`boundary`、`error` のどれかで、3つとも揃っている
+- `case` は `normal`、`boundary`、`error` のどれかで、モジュールでは3つとも揃っている。
+  変更は揃えなくてよい。条件が確かめるのは変える振る舞いだけで、変えない振る舞いは既存の
+  テストが守る
 - `kind` は `unit` か `integration`。`integration` は requires を持つモジュールだけが持てる
 - `then` が単独で具体的な値を述べる。数、引用符で囲んだリテラル、例外の型、空のコレクション
   （`[]` `{}` `()`）、`True` / `False` / `None` のどれか（`CONCRETE`）
@@ -921,12 +1101,12 @@ ac/
 
 | 検査 | 内容 |
 |---|---|
-| 存在 | requires の名前を、`from` のモジュールが提供している。`from` が既存のファイルなら、その HEAD の宣言にある |
-| 署名の一致 | この設計のモジュールから求める署名が、提供する provides の行と同じ（空白の違いは数えない） |
-| 依存の循環 | モジュールの依存に輪が無い |
-| 未使用 | どのモジュールも求めない provides が無い。`"entry": true` の行は除く |
+| 存在 | requires の名前を、`from` のモジュールが提供している。`from` が既存のファイルなら、そこに名前を置く変更があるか、HEAD の宣言にある |
+| 署名の一致 | この設計のモジュールか変更から求める署名が、提供する provides の行と同じ（空白の違いは数えない） |
+| 依存の循環 | 単位の依存に輪が無い。既存のファイルに名前を置く変更は、その名前を求める単位の依存先になる |
+| 未使用 | どの単位も求めないモジュールの provides が無い。`"entry": true` の行と、変更の provides は除く。変更が置く名前は既存のコードがすでに呼んでいる |
 | 形 | provides の中のコンテナ型が中身を述べている（`dict[str, int]`、`List<Cell>` など） |
-| 居場所 | 1つの名前を提供するモジュールは1つ |
+| 居場所 | 1つの名前を提供する単位は1つ |
 
 ほかに、2つのモジュールのテストのファイル名が重なれば拒む。C# のクラス名と C++ の
 スイート名はファイル名から決まり、重なると2つのモジュールのテストが同じ名前で選ばれる。
@@ -939,17 +1119,19 @@ ac/
 ### 6-6. 下流の計画
 
 `modules approve` は設計から `.runner/tasks.json` を作る（`build_tasks`）。受け入れ条件を
-含むので、コミットしない。モジュールは依存先が先に来る順に並ぶ。
+含むので、コミットしない。単位は依存先が先に来る順に並ぶ。計画は言語と持ち込む先と一緒に
+`mode` を持ち、`run` はそれで動く。
 
 | キー | 中身 |
 |---|---|
-| `id` | モジュールの id |
+| `id` | 単位の id |
+| `unit` | `module` か `change` |
 | `kind` | 依存先があれば `integration`、無ければ `unit` |
 | `depends_on` | この設計の中の依存先 |
-| `contracts.provides`、`contracts.requires` | 契約の署名に置き場を添えた行（`legacy_line`）。Python は `-- defined in <モジュール>`、ほかは `<ファイル>: ` を前に付ける |
+| `contracts.provides`、`contracts.requires` | 契約の署名に置き場を添えた行（`legacy_line`）。Python は `-- defined in <モジュール>`、ほかは `<ファイル>: ` を前に付ける。変更の provides の置き場は `in` のファイル |
 | `acceptance` | 受け入れ条件 |
-| `files_write` | モジュールのファイル |
-| `files_test` | 単体テストのファイルと、統合の条件があれば統合テストのファイル。名前は言語の決まりに合わせる（`tests/test_game_board.py`、`tests/game/BoardTests.cs` など） |
+| `files_write` | モジュールのファイル。変更なら `edits` のファイルすべて |
+| `files_test` | 単体テストのファイルと、統合の条件があれば統合テストのファイル。名前は言語の決まりに合わせる（`tests/test_game_board.py`、`tests/game/BoardTests.cs` など）。変更はテストのファイル1つ（`tests/test_changes_ScoreBonus.py`、`tests/changes/ScoreBonusTests.cs` など） |
 | `expected_tests` | 条件の数 |
 | `max_attempts` | 3 |
 | `design` | 詳細設計と受け入れ条件のハッシュ。緑のときに台帳に残す |
@@ -965,7 +1147,8 @@ ac/
 {"ts":"2026-10-14T10:22:31+0900","event":"RED_GATE","step":"game/board","result":"pass","tests":5}
 {"ts":"...","event":"VERIFY","step":"game/board","attempt":1,"backend":"claude","green":false}
 {"ts":"...","event":"FAILED","step":"game/score","phase":"VERIFY","modules":["game/score","game/board"]}
-{"ts":"...","event":"SENT_BACK","modules":["game/score"]}
+{"ts":"...","event":"SENT_BACK","modules":["game/score"],"by":"human"}
+{"ts":"...","event":"AUTO_REOPEN","step":"game/score","modules":["game/score"],"count":1}
 {"ts":"...","event":"GREEN","step":"game/score","attempts":2,"design":"<ハッシュ>"}
 ```
 
@@ -978,7 +1161,9 @@ ac/
 （`fail_module`）:
 
 1. `plan/FAILURE.md` に止まった位相、理由、試行、落ちたテスト、関わったモジュールを書く。
-   関わったモジュールは、止まったモジュールと、テストが落ちたモジュール
+   関わったモジュールは、止まったモジュールと、テストが落ちたモジュール。止まったモジュールが
+   書かないファイルのビルドが落ちていれば、設計より先に箱の参照と取り込んだコードを疑うよう
+   次にすることに書く
 2. 段を `midstream`、`open` を `[]` にする
 3. 台帳に `FAILED` を書き、`FAILURE.md`、段、台帳をコミットする
 
@@ -994,16 +1179,29 @@ ac/
 
 ### 7-3. 設計を差し戻さずに止まるもの
 
-次の3つは、設計にもソルバーにも落ち度が無い。中段に戻さず、段は `downstream` のまま止まる。
+次の4つは、設計にもソルバーにも落ち度が無い。中段に戻さず、段は `downstream` のまま止まる。
 
 | 止まり方 | 終了コード | 台帳 | 次の操作 |
 |---|---|---|---|
 | 箱が書き込みを拒んだ（ソルバーかビルドの出力に、柵の中への `EACCES`、`EPERM`、`EROFS`、`ENOSPC`） | 6 | `INFRA_FAILURE` | 権限を直し、`reset <モジュール>` の後に `run --all` |
+| ツールチェーンが通らない（C# の `dotnet restore` が落ちた） | 7 | `TOOLCHAIN_FAILURE` | フィードか参照を直し、`reset <モジュール>` の後に `run --all` |
 | 利用枠が待っても戻らない | 5 | `QUOTA_WAIT` | 枠が戻ったら `reset <モジュール>` の後に同じコマンド |
 | 最初のモジュールの前に、既存のテストが落ちている | 2 | `BASELINE` | 既存のテストを直す |
 
 `plan/`、`docs/`、`ac/` や凍結したテストへの書き込みが拒まれたのは、柵が効いた証拠だ。
 ソルバーの誤りとして扱い、試行を使う。
+
+取り込んだ Unity のプロジェクト（`ProjectSettings/ProjectVersion.txt` がある）は、柵が
+`Assets/` の外にあるか、`unity-refs` が無いか古ければ、`basic draft`、`modules draft`、
+`modules approve`、`run --all` が終了コード 1 で拒む。`status` は同じ理由を `blocked:` の行で
+出す。柵の外の既存コードは変更が触れず、参照が無いか古ければ既存コードのビルドが落ちる。
+どちらも設計の誤りに見えるので、書かせる前に止める。
+
+参照の古さは `unity-refs/fingerprint.txt` で判断する。`swa-unity-refs` が、参照を作った元の
+`ProjectSettings/ProjectVersion.txt`、`Packages/manifest.json`、`Packages/packages-lock.json` の
+SHA-256 を `<パス>\t<ハッシュ>` の行で書く。ハッシュは CRLF を LF にそろえてから取る。ランナーは
+作業ツリーの同じファイルと比べ、1つでも違えばそのパスを挙げて拒む。作業ツリーに無いファイルは
+比べない。`fingerprint.txt` が無い参照も拒む。
 
 ### 7-4. やり直し
 
@@ -1021,7 +1219,7 @@ ac/
 
 ### 7-5. 走行の設定
 
-上限、やり直しの方針、ソルバーの段は `/srv/loop/settings.json`（root 所有）に置く。
+上限、やり直しの方針、ソルバーの段は `/srv/swa/settings.json`（root 所有）に置く。
 下流の計画はランナーが設計から作るので、人が書く場所はそこに無い。無ければ既定で走る。
 知らないキーがあれば止まる。
 
@@ -1043,17 +1241,21 @@ ac/
 
 ## 8. CLI
 
-`sudo -u runner python3 /srv/loop/runner/loop.py <コマンド>` で呼ぶ。保守ユーザーは
-`loop` のコマンド（COMMANDS.md）から使う。
+`sudo -u runner python3 /srv/swa/runner/swa.py <コマンド>` で呼ぶ。保守ユーザーは
+`swa` のコマンド（COMMANDS.md）から使う。
 
 ```text
 spec import                     # §3-2
-basic draft [--language <言語>] [--framework <持ち込む先>]
-basic approve
-modules draft                   # 書いた後に modules critique を続けて流す
+basic draft [--language <言語>] [--framework <持ち込む先>] [--mode <new|existing>]
+basic approve [--by <human|auto>]
+modules draft [--by <human|auto>] # 書いた後に modules critique を続けて流す
 modules critique
-modules approve
-reopen <モジュール>...
+modules approve [--by <human|auto>]
+reopen <モジュール>... [--by <human|auto>]
+auto set <manual|auto>          # §3-6
+auto show                       # Auto/Manual と、Auto が繰り返した回数を JSON で
+auto advance                    # せきで、次に流す走行の名前を最後の行に出す
+crates fetch                    # Rust: 基本設計のクレートを取りに行き、Cargo.lock をコミットする（§3-7）
 check                           # 今の設計を検査する。誰も呼ばない
 status                          # 段とモジュールごとの状態
 run <モジュール>                # 1モジュール
@@ -1077,6 +1279,7 @@ reset <モジュール>              # 止まったモジュールを捨て、�
 | `--budget` の壁時計を使い切った（モジュールの切れ目で判定） | 2 |
 | 利用枠が待っても戻らない | 5 |
 | 箱が書き込みを拒んだ | 6 |
+| ツールチェーンが通らない | 7 |
 
 計画は始めに1回読む。緑のモジュールは台帳から判別して飛ばすので、**中断しても
 モジュールの境界からは再開できる**（位相の途中からは §10-5 のまま未対応）。
@@ -1090,6 +1293,7 @@ reset <モジュール>              # 止まったモジュールを捨て、�
 | 2 | 停止・拒否（検査に落ちた、プランナーが検査を通る設計を書けなかった、モジュールが止まった） |
 | 5 | 利用枠 |
 | 6 | 箱の故障 |
+| 7 | ツールチェーンの故障 |
 
 **自動で次の段へ進む経路は無い。** 段を進めるのは人間の承認だけだ。
 
@@ -1111,7 +1315,7 @@ reset <モジュール>              # 止まったモジュールを捨て、�
      （§4-4-1）
    - **ツール**: `Read` `Write` `Edit` だけを許し、`Bash` は禁止する。テストを走らせる
      許可は、自分の書いたコードを動かす許可と同じだから。`smoke-pytest` がこれを確かめる
-   - **認証の渡し方**: `claude setup-token` のトークンを `/etc/loop/solver.env`
+   - **認証の渡し方**: `claude setup-token` のトークンを `/etc/swa/solver.env`
      （`root:solver 640`）に置く。planner と critic も同じ形で、それぞれ自分のファイルだけを
      読める。Codex を使う場合は `solver` 自身の対話ログイン
      （`sudo -u solver -H codex login --device-auth`）で、`/home/solver/.codex`（0700）に落ちる
@@ -1125,7 +1329,7 @@ reset <モジュール>              # 止まったモジュールを捨て、�
    **プランナー側は実測で 1800s に引き上げた**（2026-08-21）。
    引き上げと同時に、**その値を `solver-run` / `planner-run` へ渡すよう直した** ──
    両スクリプトは第2引数が無いと `900` を使うので、`TIMEOUTS` だけ上げても
-   実際に効く上限は動かない。run 5 は loop.py に 1800 と書いてある状態で
+   実際に効く上限は動かない。run 5 は swa.py に 1800 と書いてある状態で
    **900 秒で2回殺された**。ランナー側の `subprocess` タイムアウトは
    `+BACKSTOP_MARGIN`（120s）で、スクリプトの `--kill-after=30` の外側に置く。計画に要した時間は
    8分（run 4）・12分（run 3）・16分超（run 5、旧 960s で打ち切り）で、
@@ -1141,6 +1345,13 @@ reset <モジュール>              # 止まったモジュールを捨て、�
 
 ## 更新履歴
 
+- 2026/11/08: §3-7 に Rust と持ち込む先 kernel を追加。§6-2 に `## 使うクレート`、§8 に `crates fetch` を追加
+- 2026/11/08: §3-6 に Auto/Manual を追加。段のコマンドに `--by`、§8 に `auto` を追加
+- 2026/10/24: §7-3 に Unity の参照の指紋による古さの判定と、`run --all` と `status` での確認を追加
+- 2026/10/21: §3-3 に既存のモードで仕様書が書いていない部分をプランナーがコードから決めることを、§6-2 に `## コードから決めたこと` の節を追加
+- 2026/10/20: §5 にソルバーのコメントの言語を追加
+- 2026/10/20: §3 に走行のモードと変更の単位、§6 に既存のモードの基本設計の節と変更の詳細設計仕様書の形を追加。プランナーの読める範囲を `src/` からリポジトリに変更
+- 2026/10/18: コマンド、ファイル、パス、環境変数、git の remote の名前を `loop` から `swa` に変更
 - 2026/10/14: 3段（上流、中段、下流）の設計に置き換え。§0、§2、§3、§5 の冒頭、§6 から §9 を書き直し、計画の提案、批評の改訂、エスカレーション、リンタを削除
 - 2026/10/01: §4-1 に C# のスタブに対して落ちたテストの書き直しを追加し、§5 に C# のフィールドの既定値の伝達を追加
 - 2026/09/30: §5-1 と §5-3 に C# の入れ子の型のスタブを追加

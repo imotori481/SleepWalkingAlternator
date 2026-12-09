@@ -2,7 +2,7 @@ let session;
 
 async function api(path, options = {}) {
   const headers = {"Content-Type": "application/json", ...(options.headers || {})};
-  if (options.method === "POST") headers["X-Loop-Token"] = session.token;
+  if (options.method === "POST") headers["X-Swa-Token"] = session.token;
   const response = await fetch(path, {...options, headers, cache: "no-store"});
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
@@ -99,6 +99,15 @@ const KINDS = [
   {key: "input", label: "入力", color: "#d55181"},
   {key: "output", label: "出力", color: "#008300"},
 ];
+// モデルは系統でまとめて積む。色は系統に付く。名前に系統の語が無いモデルと、
+// どのモデルの分か分からない消費はその他に入れる。
+const FAMILIES = [
+  {key: "opus", label: "Opus", color: "#3987e5"},
+  {key: "sonnet", label: "Sonnet", color: "#d95926"},
+  {key: "haiku", label: "Haiku", color: "#199e70"},
+  {key: "fable", label: "Fable", color: "#9085e9"},
+  {key: "other", label: "その他", color: "#8a8984"},
+];
 const OUTCOME = {green: "完了", stopped: "停止", running: "未完了", abandoned: "中断", active: "走行中"};
 const SVG = "http://www.w3.org/2000/svg";
 const compact = new Intl.NumberFormat("ja-JP", {notation: "compact", maximumFractionDigits: 1});
@@ -111,6 +120,8 @@ const METRIC = {
 };
 // 役割のグラフに出す量と、種類のグラフに出す役。all は3役の和。
 let roleMetric = "tokens", kindRole = "all", shownRuns = [];
+// モデルのグラフに出す量と役。
+let modelMetric = "tokens", modelRole = "all";
 
 function svg(tag, attributes) {
   const element = document.createElementNS(SVG, tag);
@@ -138,7 +149,7 @@ function mergeRuns(mirror, live) {
     const entry = {source: `箱: ${live.project}`, started: live.loop.started, tokens: live.loop.tokens,
                    outcome: live.loop.outcome === "running" ? "active" : live.loop.outcome};
     // 箱のログに read と write が無い（それを出す前のランナーの）回は、種類別を
-    // 数えられない。USD を返さない古い `loop now` もある。そのときは写しの値を残す。
+    // 数えられない。USD を返さない古い `swa now` もある。そのときは写しの値を残す。
     if (live.loop.kinds) entry.kinds = live.loop.kinds;
     if (live.loop.usd) entry.usd = live.loop.usd;
     const same = runs.findIndex(run => [`projects/${live.project}`, "project"].includes(run.source)
@@ -158,6 +169,7 @@ function drawTokens() {
   shownRuns = runs;
   renderRoles(runs);
   renderKinds(runs);
+  renderModels(runs);
 }
 
 // ボタンの組の1つを押された状態にし、その値を渡す。
@@ -174,20 +186,18 @@ function toggle(selector, onChange) {
 // 中身が変わったときだけ描き直す。
 let drawnCritique = "";
 
-// クリティックの指摘。箱の CRITIQUE.json があれば指摘ごとに出し、無ければログの段落を出す。
+// クリティックの指摘。箱の CRITIQUE.json を指摘ごとに出す。
 // 指摘はプランナーに戻らない。直させたいことは、設計の欄の差し戻しのコメントに書く。
 function renderCritique(value) {
   const findings = value.findings;
-  const key = JSON.stringify([findings, findings ? null : value.loop?.critique]);
+  const key = JSON.stringify(findings);
   if (key === drawnCritique) return;
   drawnCritique = key;
   const box = document.querySelector("#critique"); box.replaceChildren();
   const at = document.querySelector("#critique-at");
   if (!findings) {
-    const critique = value.loop?.critique;
-    at.textContent = critique?.at || "";
-    box.append(critique ? text("pre", critique.text)
-                        : text("p", "今の回にクリティックの指摘はありません。", "why"));
+    at.textContent = "";
+    box.append(text("p", "今の回にクリティックの指摘はありません。", "why"));
     return;
   }
   at.textContent = findings.at || "";
@@ -239,9 +249,9 @@ function gateActions(label) {
   const box = document.createElement("div"); box.className = "stack";
   const comment = document.createElement("textarea"); comment.maxLength = 4000;
   comment.placeholder = "差し戻すときのコメント。プランナーが次の書き直しで読む";
-  const approve = document.createElement("button"); approve.textContent = `${label}を承認（loop approve）`;
+  const approve = document.createElement("button"); approve.textContent = `${label}を承認（swa approve）`;
   approve.onclick = () => act(approve, "/api/approve", {}, `${label}を承認して次の段へ流します。よいですか？`);
-  const reject = document.createElement("button"); reject.textContent = "差し戻す（loop reject）"; reject.className = "quiet";
+  const reject = document.createElement("button"); reject.textContent = "差し戻す（swa reject）"; reject.className = "quiet";
   reject.onclick = () => {
     if (!comment.value.trim()) { alert("差し戻すにはコメントを書いてください。"); return; }
     act(reject, "/api/reject", {comment: comment.value}, `コメントを付けて${label}を書き直させます。よいですか？`);
@@ -259,7 +269,7 @@ function reopenActions(modules) {
     check.type = "checkbox"; check.value = id; label.append(check, ` ${id}`);
     return {label, check};
   });
-  const button = document.createElement("button"); button.textContent = "選んだモジュールを中段に戻す（loop reopen）";
+  const button = document.createElement("button"); button.textContent = "選んだモジュールを中段に戻す（swa reopen）";
   button.onclick = () => {
     const chosen = boxes.filter(item => item.check.checked).map(item => item.check.value);
     if (!chosen.length) { alert("直すモジュールを1つ以上選んでください。"); return; }
@@ -317,8 +327,49 @@ function dependencyGraph(iface) {
     group.append(title, svg("rect", {x: at[id].x, y: at[id].y, width: node.width, height: node.height, rx: 4}), label);
     root.append(group);
   }
-  const plot = document.createElement("div"); plot.className = "plot graph"; plot.append(root);
-  return plot;
+  return zoomable(root, width, height);
+}
+
+// 依存関係の図の倍率。5秒ごとに描き直しても保つ。1 は図の元の大きさ。
+let graphScale = 1;
+
+// 図を枠の中でスクロールさせ、倍率を変えられるようにする。
+// Ctrl とホイールで拡大と縮小、ドラッグで移動、全画面で画面いっぱいに出す。
+function zoomable(root, width, height) {
+  const view = document.createElement("div"); view.className = "plot graph"; view.append(root);
+  const percent = text("span", "", "zoom-level");
+  const apply = scale => {
+    graphScale = Math.min(4, Math.max(0.25, scale));
+    root.setAttribute("width", width * graphScale); root.setAttribute("height", height * graphScale);
+    percent.textContent = `${Math.round(graphScale * 100)}%`;
+  };
+  const button = (label, onClick) => {
+    const element = document.createElement("button"); element.className = "quiet";
+    element.textContent = label; element.onclick = onClick;
+    return element;
+  };
+  const wrap = document.createElement("div"); wrap.className = "graph-wrap";
+  const bar = document.createElement("div"); bar.className = "zoom";
+  bar.append(button("−", () => apply(graphScale / 1.25)), percent, button("＋", () => apply(graphScale * 1.25)),
+             button("幅に合わせる", () => apply(view.clientWidth / width)), button("100%", () => apply(1)),
+             button("全画面", () => document.fullscreenElement ? document.exitFullscreen() : wrap.requestFullscreen()));
+  view.addEventListener("wheel", event => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    apply(graphScale * (event.deltaY < 0 ? 1.1 : 1 / 1.1));
+  }, {passive: false});
+  view.onpointerdown = event => {
+    const start = {x: event.clientX, y: event.clientY, left: view.scrollLeft, top: view.scrollTop};
+    view.setPointerCapture(event.pointerId);
+    view.onpointermove = move => {
+      view.scrollLeft = start.left - (move.clientX - start.x);
+      view.scrollTop = start.top - (move.clientY - start.y);
+    };
+  };
+  view.onpointerup = view.onpointercancel = () => { view.onpointermove = null; };
+  apply(graphScale);
+  wrap.append(bar, view);
+  return wrap;
 }
 
 function renderDesign(value) {
@@ -354,6 +405,12 @@ function renderDesign(value) {
       text("h4", "入口（\"entry\": true）"), text("pre", entries.join("\n") || "—")));
   }
 
+  const auto = value.auto;
+  if (auto && ["upstream", "midstream"].includes(stage)) {
+    const reopens = Object.entries(auto.reopens || {}).map(([id, n]) => `${id} ${n}/${auto.limits.reopens}`);
+    box.append(text("p", `Auto / Manual: ${AUTO_LABEL[auto.mode] || auto.mode}。Auto の書き直し ${auto.redrafts}/${auto.limits.redrafts}`
+      + (reopens.length ? `、中段に戻した回数 ${reopens.join(", ")}` : ""), "why"));
+  }
   if (liveState.running) { box.append(text("p", "走っている間は操作できません。", "why")); return; }
   if (stage === "upstream") box.append(gateActions("基本設計"));
   else if (stage === "midstream" && Array.isArray(value.stage.open) && !value.stage.open.length) {
@@ -371,6 +428,7 @@ async function refreshDesign() {
   let value;
   try { value = await api("/api/design"); } catch (error) { value = {error: error.message}; }
   renderDesign(value);
+  renderUnityBox(value.unity, value.error);
 }
 
 const CHART = {width: 800, height: 280, top: 12, bottom: 30, left: 56};
@@ -563,7 +621,102 @@ function renderKinds(runs) {
   chart.append(root, tip);
 }
 
-const STEP_STATE = {green: "完了", active: "作業中", pending: "未着手"};
+function modelFamily(name) {
+  return FAMILIES.find(family => family.key !== "other" && name.toLowerCase().includes(family.key)) || FAMILIES.at(-1);
+}
+
+// 選んだ役の、モデルごとと系統ごとの量。内訳の無い回は null。
+function modelValues(run) {
+  if (!run.models) return null;
+  const roles = modelRole === "all" ? ROLES.map(role => role.key) : [modelRole];
+  const byModel = {};
+  for (const role of roles) {
+    for (const [name, value] of Object.entries(run.models[role] || {})) {
+      byModel[name] = (byModel[name] || 0) + (value?.[modelMetric] || 0);
+    }
+  }
+  const names = Object.keys(byModel);
+  if (!names.length) return null;
+  const families = Object.fromEntries(FAMILIES.map(family => [family.key, 0]));
+  for (const name of names) families[modelFamily(name).key] += byModel[name];
+  return {byModel, families, total: names.reduce((sum, name) => sum + byModel[name], 0)};
+}
+
+function renderModels(runs) {
+  const metric = METRIC[modelMetric];
+  renderLegend("#model-legend", FAMILIES);
+  const values = runs.map(modelValues);
+
+  const head = document.querySelector("#model-head"); head.replaceChildren();
+  for (const label of ["回", "写し", "開始", ...FAMILIES.map(family => family.label)]) head.append(text("th", label));
+  const table = document.querySelector("#model-table"); table.replaceChildren();
+  runs.map((run, index) => [run, values[index]]).reverse().forEach(([run, value]) => {
+    const row = document.createElement("tr");
+    row.append(text("td", run.run), text("td", run.source), text("td", run.started),
+               ...FAMILIES.map(family => text("td", value ? metric.exact(value.families[family.key]) : "—")));
+    table.append(row);
+  });
+
+  const chart = document.querySelector("#model-chart"); chart.replaceChildren();
+  if (!values.some(Boolean)) { chart.append(text("p", "モデルごとの記録がまだありません。", "why")); return; }
+
+  const {width, height, left, top, bottom} = CHART, right = 16, gap = 2;
+  const plotWidth = width - left - right, plotHeight = height - top - bottom;
+  const max = niceMax(Math.max(...values.map(value => value?.total || 0)));
+  const band = plotWidth / runs.length, barWidth = Math.min(36, band * 0.6);
+  const x = index => left + band * (index + 0.5);
+  const y = value => top + plotHeight - value / max * plotHeight;
+  const root = svg("svg", {viewBox: `0 0 ${width} ${height}`, role: "img",
+                           "aria-label": `run --all の回ごとの、モデル別の消費（${metric.label}）`});
+  drawAxes(root, runs, max, metric.axis, x, y, right);
+
+  const tip = document.createElement("div"); tip.className = "tip"; tip.hidden = true;
+  const bars = runs.map((run, index) => {
+    const group = svg("g", {class: "bar"});
+    let base = 0;
+    for (const family of FAMILIES) {
+      const value = values[index]?.families[family.key] || 0;
+      if (!value) continue;
+      // 下の段との間に、面の色の隙間を2px空ける。
+      const segment = y(base) - y(base + value) - (base ? gap : 0);
+      if (segment > 0) {
+        group.append(svg("rect", {x: x(index) - barWidth / 2, y: y(base + value), width: barWidth,
+                                  height: segment, fill: family.color}));
+      }
+      base += value;
+    }
+    root.append(group);
+    return group;
+  });
+
+  runs.forEach((run, index) => {
+    const hit = svg("rect", {x: left + band * index, y: top, width: band, height: plotHeight, fill: "transparent"});
+    hit.onmouseenter = () => {
+      bars.forEach((bar, other) => bar.classList.toggle("dim", other !== index));
+      tipHeading(tip, run);
+      const value = values[index];
+      if (!value) {
+        tip.append(text("p", "モデルごとの内訳がありません", "why"));
+      } else {
+        // 系統の中の個々のモデルも出す。積みの上の系統から並べる。
+        const names = Object.keys(value.byModel).sort((a, b) =>
+          FAMILIES.indexOf(modelFamily(b)) - FAMILIES.indexOf(modelFamily(a)) || a.localeCompare(b));
+        for (const name of names) {
+          tip.append(tipLine(modelFamily(name).color, name === "unknown" ? "不明" : name,
+                             metric.exact(value.byModel[name])));
+        }
+        tip.append(tipLine("", "合計", metric.exact(value.total)));
+      }
+      placeTip(chart, root, tip, x(index));
+    };
+    hit.onmouseleave = () => { tip.hidden = true; bars.forEach(bar => bar.classList.remove("dim")); };
+    root.append(hit);
+  });
+  chart.style.position = "relative";
+  chart.append(root, tip);
+}
+
+const STEP_STATE ={green: "完了", active: "作業中", pending: "未着手"};
 
 function text(tag, value, className) {
   const element = document.createElement(tag);
@@ -626,8 +779,19 @@ async function refreshLive() {
   catch (error) { value = {error: error.message}; }
   renderLive(value);
   renderControl(value);
-  const seen = JSON.stringify([value.error, value.running, value.last, value.now?.stage]);
+  refreshIssue(value);
+  const seen =JSON.stringify([value.error, value.running, value.last, value.now?.stage]);
   if (seen !== designSeen) { designSeen = seen; await refreshDesign(); }
+  // 箱が送ったコミットをサーバが自分で引き始めたら、その更新も追う。
+  if (session.scope === "local") {
+    try { if ((await api("/api/pull")).started !== pullSeen) await watchPull(); } catch (error) { /* 次の回で見る */ }
+    // Unity の欄は今のプロジェクトのもの。プロジェクトが替わったら読み直す。
+    if (value.project && value.project !== unityProject) {
+      unityProject = value.project; unitySeen = null;
+      document.querySelector("#unity-folder").value = "";
+      await watchUnity();
+    }
+  }
 }
 
 // ---- 操作 -------------------------------------------------------------------
@@ -636,7 +800,7 @@ const ROLE_LABEL = Object.fromEntries(ROLES.map(role => [role.key, role.label]))
 const PROJECT_STATE = {current: "使用中", parked: "退避中", new: "未構築"};
 // モデル欄の候補。ここに無い名前も打てる。
 const MODEL_OPTIONS = ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5",
-                       "claude-haiku-4-5-20251001", "opus", "sonnet", "haiku"];
+                       "claude-haiku-5-5", "claude-haiku-4-5-20251001", "opus", "sonnet", "haiku"];
 let liveState = {running: false, switching: false, reachable: false}, drawnProjects = "";
 
 // 箱への操作を1つ流す。押したボタンは終わるまで押せなくする。
@@ -661,6 +825,10 @@ function updateRunButtons() {
     !reachable || running || switching || !document.querySelector("#reset-step").options.length;
   // 取り込みの最後は切り替えなので、走行中と切り替え中は箱が断る。
   document.querySelector("#import").disabled = importing || !reachable || running || switching;
+  // 確かめるのはホストだけで済む。置き換えは、走行中と切り替え中は箱が断る。
+  document.querySelector("#unity-check").disabled = unityRunning || !unityReady;
+  document.querySelector("#unity-send").disabled =
+    unityRunning || !unityReady || !reachable || running || switching;
 }
 
 // やり直せるのは緑でないモジュール。選んだものは5秒ごとの更新で変えない。
@@ -698,6 +866,31 @@ function renderControl(value) {
     document.querySelector("#switch-log").textContent = value.switch.log.join("\n");
   }
   renderProjects(value.projects || [], value.error);
+  renderAuto(value);
+}
+
+const AUTO_LABEL = {manual: "Manual", auto: "Auto"};
+let autoMode = null;
+
+// Auto/Manual と切り替えのボタン。走っている間も切り替えられる。
+function renderAuto(value) {
+  autoMode = value.error ? null : (value.auto || "manual");
+  document.querySelector("#auto-state").textContent =
+    `Auto / Manual: ${autoMode ? AUTO_LABEL[autoMode] : "—"}`;
+  const toggle = document.querySelector("#auto-toggle");
+  toggle.disabled = !autoMode || liveState.switching;
+  toggle.textContent = autoMode === "auto" ? "Manual にする（swa auto manual）" : "Auto にする（swa auto auto）";
+}
+
+function switchAuto(element) {
+  if (!autoMode) return;
+  const next = autoMode === "auto" ? "manual" : "auto";
+  const question = next === "manual"
+    ? (liveState.running ? "Manual にします。走っている段はそのまま終え、次のせきで止まります。よいですか？"
+                         : "Manual にします。せきでは人の承認を待ちます。よいですか？")
+    : (liveState.running ? "Auto にします。次のせきから人を待たずに通します。よいですか？"
+                         : "Auto にします。基本設計か詳細設計のせきで止まっていれば、今から通して続けます。よいですか？");
+  act(element, "/api/auto", {mode: next}, question);
 }
 
 function renderProjects(projects, error) {
@@ -749,7 +942,54 @@ async function loadSettings() {
   if (value.languages.includes(chosen)) language.value = chosen;
   frameworksByLanguage = value.frameworks || {};
   fillFrameworks();
-  for (const [role, current] of Object.entries(value.roles)) box.append(modelRow(role, current, value.efforts));
+  renderRust(value.rust);
+  const rows = [];
+  for (const [role, current] of Object.entries(value.roles)) box.append(modelRow(role, current, value.efforts, rows));
+  if (session.scope !== "local" || !rows.length) return;
+  const save = document.createElement("button"); save.textContent = "保存";
+  save.onclick = () => saveModels(save, rows);
+  const actions = document.createElement("div"); actions.className = "actions"; actions.append(save);
+  box.append(actions);
+}
+
+// 変えた役だけを1つずつ書き換える。箱への要求は役ごとに1つ。
+async function saveModels(save, rows) {
+  const changed = rows.filter(row => JSON.stringify(row.body()) !== JSON.stringify(row.saved));
+  if (!changed.length) { alert("変えた役がありません。"); return; }
+  save.disabled = true;
+  try {
+    for (const row of changed) {
+      try { await api("/api/model", {method: "POST", body: JSON.stringify(row.body())}); }
+      catch (error) { throw new Error(`${ROLE_LABEL[row.role] || row.role}: ${error.message}`); }
+    }
+  } catch (error) { alert(error.message); }
+  await loadSettings();
+}
+
+// 箱の Rust の版。入れている途中なら、終わるまで読み直す。
+let rustInstalling = false;
+function renderRust(rust) {
+  const state = document.querySelector("#rust-state"), log = document.querySelector("#rust-log");
+  if (!rust) { state.textContent = "読めません"; return; }
+  const list = (rust.toolchains || []).join(", ") || "（入っていない）";
+  state.textContent = `入っている版: ${list}。新規のモードの stable は ${rust.stable || "—"}、nightly は ${rust.nightly || "—"}`
+    + (rust.installing ? "。いま版を入れています" : "");
+  log.hidden = !(rust.log || []).length;
+  log.textContent = (rust.log || []).join("\n");
+  document.querySelector("#rust-install").disabled = rust.installing || liveState.running;
+  if (rust.installing && !rustInstalling) {
+    rustInstalling = true;
+    setTimeout(async () => { rustInstalling = false; await loadSettings(); }, 5000);
+  }
+}
+
+async function installRust(button) {
+  const version = document.querySelector("#rust-version").value.trim();
+  if (!version) { alert("足す版を入れてください。"); return; }
+  button.disabled = true;
+  try { alert((await api("/api/rust-toolchain", {method: "POST", body: JSON.stringify({version})})).message); }
+  catch (error) { alert(error.message); }
+  await loadSettings();
 }
 
 // 言語ごとの持ち込む先。先頭が言語の既定。
@@ -762,40 +1002,147 @@ function fillFrameworks() {
   if (names.includes(chosen)) select.value = chosen;
 }
 
-function modelRow(role, current, efforts) {
+// 1つの役の行。書き換えられる行は rows に、今の値と保存した値を足す。
+function modelRow(role, current, efforts, rows) {
   const row = document.createElement("div"); row.className = "model-row";
   row.append(text("span", ROLE_LABEL[role] || role));
-  if (!current) { row.append(text("p", `/etc/loop/${role}.env がありません`, "why")); return row; }
+  if (!current) { row.append(text("p", `/etc/swa/${role}.env がありません`, "why")); return row; }
   const model = document.createElement("input");
   model.value = current.model; model.placeholder = "既定"; model.setAttribute("list", "model-options");
   const effort = document.createElement("select");
   effort.append(new Option("既定", ""), ...efforts.map(name => new Option(name, name)));
   effort.value = current.effort;
-  row.append(model, effort);
-  if (session.scope !== "local") { model.disabled = effort.disabled = true; return row; }
-  const save = document.createElement("button"); save.textContent = "保存";
-  save.onclick = async () => {
-    save.disabled = true;
-    try {
-      await api("/api/model", {method: "POST", body: JSON.stringify(
-        {role, model: model.value.trim(), effort: effort.value})});
-      await loadSettings();
-    } catch (error) { alert(error.message); save.disabled = false; }
+  // 助手の欄は settings が subagent を返す役（planner と solver）にだけ出す。
+  let subagent = null;
+  if ("subagent" in current) {
+    subagent = document.createElement("input");
+    subagent.value = current.subagent; subagent.placeholder = "助手なし";
+    subagent.title = "SWA_SUBAGENT_MODEL。探索と機械的な書き換えを回す助手のモデル";
+    subagent.setAttribute("list", "model-options");
+  }
+  row.append(model, effort, subagent || document.createElement("div"));
+  if (session.scope !== "local") {
+    model.disabled = effort.disabled = true;
+    if (subagent) subagent.disabled = true;
+    return row;
+  }
+  const body = () => {
+    const value = {role, model: model.value.trim(), effort: effort.value};
+    if (subagent) value.subagent = subagent.value.trim();
+    return value;
   };
-  row.append(save);
+  rows.push({role, body, saved: body()});
   return row;
 }
 
 async function startRun(element) {
-  const file = document.querySelector("#spec").files[0];
-  if (!file) { alert("仕様書のファイルを選んでください。"); return; }
+  const spec = document.querySelector("#spec-text").value;
+  if (!spec.trim()) { alert("仕様書の欄に本文を入れてください。"); return; }
+  const mode = document.querySelector("#mode");
+  if (!mode.value) { alert("モードを選んでください。"); return; }
   const language = document.querySelector("#language").value;
   const framework = document.querySelector("#framework").value;
-  await act(element, "/api/start", {spec: await file.text(), language, framework},
-    `${file.name} を仕様書にして、${language}${framework ? `（${framework}）` : ""} で基本設計から始めます。よいですか？`);
+  const modeName = mode.options[mode.selectedIndex].text;
+  const approval = document.querySelector("#approval").value;
+  await act(element, "/api/start", {spec, language, framework, mode: mode.value, approval},
+    `仕様書の欄の本文（${spec.length} 字）で、${modeName}のモードと ${language}${framework ? `（${framework}）` : ""}、${AUTO_LABEL[approval]} で基本設計から始めます。よいですか？`);
 }
 
-let pullTimer = null;
+// 仕様書の欄を書き換える。人が書いた本文を黙って消さない。
+function fillSpec(value) {
+  const area = document.querySelector("#spec-text");
+  if (area.value.trim() && area.value !== value && !confirm("仕様書の欄の本文を置き換えます。よいですか？")) return false;
+  area.value = value;
+  return true;
+}
+
+async function loadSpecFile(input) {
+  const file = input.files[0];
+  if (file) fillSpec(await file.text());
+}
+
+// ---- Issue ------------------------------------------------------------------
+// Issue の本文とコメントは他人が書ける。textContent でだけ出し、HTML として描かない。
+
+function renderIssue(box, issue, withBody) {
+  box.replaceChildren(); box.hidden = false;
+  box.append(text("strong", `#${issue.number} ${issue.title}`));
+  if (String(issue.url).startsWith("https://")) {
+    const link = document.createElement("a");
+    link.href = issue.url; link.textContent = issue.url; link.target = "_blank"; link.rel = "noopener";
+    box.append(link);
+  }
+  box.append(text("p", `書いた人: ${issue.author}`, "why"));
+  if (withBody) box.append(text("pre", issue.body || "（本文なし）"));
+  box.append(text("p", issue.comments.length
+    ? `コメント ${issue.comments.length} 件。読むだけで、下書きには入らない` : "コメントなし", "why"));
+  for (const comment of issue.comments) {
+    const item = document.createElement("div"); item.className = "comment";
+    item.append(text("p", `${comment.author} / ${comment.at}`, "why"), text("pre", comment.body));
+    box.append(item);
+  }
+}
+
+function renderIssueError(box, message) {
+  box.replaceChildren(text("p", `Issue を読めません: ${message}`, "why"));
+  box.hidden = false;
+}
+
+async function readImportIssue(element) {
+  const url = document.querySelector("#import-url").value.trim();
+  const number = document.querySelector("#import-issue").value.trim();
+  const box = document.querySelector("#import-issue-view");
+  if (!url || !number) { alert("リポジトリの URL と Issue の番号を入れてください。"); return; }
+  element.disabled = true;
+  try {
+    const value = await api(`/api/issue?${new URLSearchParams({url, number})}`);
+    if (value.error) throw new Error(value.error);
+    renderIssue(box, value.issue, true);
+    const branch = document.querySelector("#import-branch");
+    if (!branch.value.trim()) branch.value = `issue-${value.issue.number}`;
+  } catch (error) { renderIssueError(box, error.message); }
+  finally { element.disabled = false; }
+}
+
+// 今のプロジェクトの作業ブランチに記録された Issue。プロジェクトかブランチが変わったときだけ読む。
+let issueSeen = null;
+
+async function refreshIssue(value) {
+  if (session.scope !== "local") return;
+  const branch = (value.projects || []).find(project => project.name === value.project)?.branch;
+  const key = value.error ? null : JSON.stringify([value.project, branch]);
+  if (key === issueSeen) return;
+  issueSeen = key;
+  const row = document.querySelector("#issue-draft-row"), draft = document.querySelector("#issue-draft");
+  const state = document.querySelector("#issue-draft-state");
+  row.hidden = true; document.querySelector("#issue-comments").hidden = true;
+  if (key === null) return;
+  let result;
+  try { result = await api("/api/issue/current"); } catch (error) { result = {error: error.message}; }
+  if (result.error) {
+    row.hidden = false; draft.hidden = true; state.textContent = `Issue を読めません: ${result.error}`;
+  } else if (result.issue) {
+    row.hidden = false; draft.hidden = false; state.textContent = "";
+    draft.textContent = `Issue #${result.issue.number} から下書き`;
+  }
+}
+
+// Issue を読み直し、題を見出し、本文をその下に入れる。コメントは横の欄に読むだけで出す。
+async function draftFromIssue(element) {
+  element.disabled = true;
+  const comments = document.querySelector("#issue-comments");
+  try {
+    const result = await api("/api/issue/current");
+    if (result.error) throw new Error(result.error);
+    if (!result.issue) throw new Error("今のプロジェクトに Issue の記録がありません");
+    const {title, body} = result.issue;
+    if (fillSpec(`# ${title}\n\n${body.trim()}\n`)) renderIssue(comments, result.issue, false);
+  } catch (error) { renderIssueError(comments, error.message); }
+  finally { element.disabled = false; }
+}
+
+// pullSeen は画面が最後に追い始めた写しの更新の開始時刻。サーバが自分で引き始めたら変わる。
+let pullTimer = null, pullSeen = null;
 
 function renderPull(value) {
   const state = document.querySelector("#pull-state"), log = document.querySelector("#pull-log");
@@ -813,6 +1160,7 @@ async function watchPull() {
   clearTimeout(pullTimer);
   let value;
   try { value = await api("/api/pull"); } catch (error) { value = {error: error.message}; }
+  pullSeen = value.started ?? pullSeen;
   renderPull(value);
   if (value.running) pullTimer = setTimeout(watchPull, 2000);
   else if (value.finished) await refresh();
@@ -846,7 +1194,7 @@ async function sendDraft(element) {
 }
 
 let importTimer = null, importing = false;
-const IMPORT_FIELDS = ["project", "url", "branch", "base", "src", "tests"];
+const IMPORT_FIELDS = ["project", "url", "branch", "base", "src", "tests", "issue"];
 
 function renderImport(value) {
   const state = document.querySelector("#import-state"), log = document.querySelector("#import-log");
@@ -873,14 +1221,80 @@ async function startImport(element) {
   if (!body.project || !body.url || !body.branch) {
     alert("プロジェクト名、リポジトリの URL、作業用ブランチを入れてください。"); return;
   }
-  if (!confirm(`${body.url} の ${body.branch} を '${body.project}' として取り込み、そこへ切り替えます。今のプロジェクトは退避されます。よいですか？`)) return;
+  const issue = body.issue ? `Issue #${body.issue} を記録して、` : "";
+  if (!confirm(`${body.url} の ${body.branch} を '${body.project}' として${issue}取り込み、そこへ切り替えます。今のプロジェクトは退避されます。よいですか？`)) return;
   element.disabled = true;
   try { renderImport(await api("/api/import", {method: "POST", body: JSON.stringify(body)})); watchImport(); }
   catch (error) { alert(error.message); updateRunButtons(); }
 }
 
-// 操作の5つの欄はタブで切り替える。選んだタブは、この端末のブラウザにだけ覚える。
-const TAB_KEY = "loop-dashboard-tab";
+// Unity の参照。箱の側の古さは設計と一緒に読み、ホストの側はフォルダと csproj を読む。
+let unityTimer = null, unityProject = "", unityRunning = false, unityReady = false, unitySeen = null;
+
+function renderUnityBox(unity, error) {
+  const box = document.querySelector("#unity-box");
+  const held = unity?.refs ? `箱の参照: Unity ${unity.version || "?"}、DLL ${unity.assemblies} 個。` : "";
+  box.textContent = error ? `箱の参照を読めません: ${error}`
+    : !unity ? "今のプロジェクトは Unity のプロジェクトではありません。"
+    : !unity.refs ? "箱に参照がありません。送るまで、ランナーは走るのを拒みます。"
+    : unity.stale === null ? `${held}指紋が無いので、送り直すまでランナーは走るのを拒みます。`
+    : unity.stale.length ? `${held}古い（${unity.stale.join(", ")} が変わった）。送り直すまで、ランナーは走るのを拒みます。`
+    : `${held}作業ツリーと合っています。`;
+}
+
+function renderUnity(value) {
+  const folder = document.querySelector("#unity-folder");
+  if (value.folder && !folder.value && document.activeElement !== folder) folder.value = value.folder;
+  unityRunning = Boolean(value.running);
+  const host = value.host;
+  unityReady = Boolean(host?.csproj && !host.older_than.length);
+  document.querySelector("#unity-host").textContent = value.error || (!value.folder ? "フォルダを覚えると、確かめて送れます。"
+    : host.error ? host.error
+    : !host.csproj ? "Assembly-CSharp.csproj がありません。Unity の Preferences > External Tools で Regenerate project files を押してください。"
+    : host.older_than.length ? `csproj が ${host.older_than.join(", ")} より古い。Unity で Regenerate project files を押し、コンパイルを待ってください。`
+    : `${value.folder} の csproj は送れる状態です。`);
+  const log = document.querySelector("#unity-log");
+  log.hidden = !value.output?.length;
+  log.textContent = (value.output || []).join("\n");
+  const what = value.dry_run ? "確かめ" : "送り";
+  document.querySelector("#unity-state").textContent = value.running ? `${what}ています（${value.job_project}）`
+    : value.finished ? `${what}: ${value.returncode === 0 ? "済み" : `失敗（${value.returncode}）`} / ${value.finished}` : "";
+  updateRunButtons();
+}
+
+async function watchUnity() {
+  clearTimeout(unityTimer);
+  if (!unityProject) return;
+  let value;
+  try { value = await api(`/api/unity?project=${encodeURIComponent(unityProject)}`); }
+  catch (error) { value = {error: error.message}; }
+  renderUnity(value);
+  if (value.running) { unityTimer = setTimeout(watchUnity, 2000); return; }
+  // 送り終えたら、箱の側の古さを読み直す。開いたときに見えた前の結果では読み直さない。
+  if (unitySeen !== null && value.finished && value.finished !== unitySeen && !value.dry_run) {
+    drawnDesign = ""; designSeen = null; await refreshDesign();
+  }
+  unitySeen = value.finished || "";
+}
+
+async function rememberUnity(element) {
+  element.disabled = true;
+  try {
+    renderUnity(await api("/api/unity/folder", {method: "POST", body: JSON.stringify(
+      {project: unityProject, folder: document.querySelector("#unity-folder").value})}));
+  } catch (error) { alert(error.message); }
+  finally { element.disabled = false; }
+}
+
+async function startUnity(element, dryRun) {
+  if (!dryRun && !confirm(`'${unityProject}' の箱の参照を、${document.querySelector("#unity-folder").value} のもので置き換えます。よいですか？`)) return;
+  element.disabled = true;
+  try { renderUnity(await api("/api/unity/send", {method: "POST", body: JSON.stringify({project: unityProject, dry_run: dryRun})})); watchUnity(); }
+  catch (error) { alert(error.message); updateRunButtons(); }
+}
+
+// 操作の欄はタブで切り替える。選んだタブは、この端末のブラウザにだけ覚える。
+const TAB_KEY = "swa-dashboard-tab";
 
 function selectTab(name) {
   const tabs = [...document.querySelectorAll("#control-tabs [role=tab]")].filter(tab => !tab.hidden);
@@ -909,13 +1323,17 @@ function setupControl() {
     for (const element of document.querySelectorAll(".local-only")) element.hidden = true;
     const note = document.querySelector("#control-note");
     note.hidden = false;
-    note.textContent = "リモートからは停止、続行、モジュールのやり直し、設計の承認と差し戻しができます。開始、最終確認の承認、プロジェクトの切り替え、モデルの変更、写しの更新、下書きの PR、取り込みはこの機械の前で。";
+    note.textContent = "リモートからは停止、続行、モジュールのやり直し、設計の承認と差し戻し、Auto と Manual の切り替えができます。開始、最終確認の承認、プロジェクトの切り替え、モデルの変更、Unity の参照、Rust の版、写しの更新、下書きの PR、取り込みはこの機械の前で。";
   }
-  // リモートで隠した「ホストの写し」と「取り込み」のタブを選ばないよう、隠したあとで開く。
+  // リモートで隠した「ホストの写し」「取り込み」「Unity」のタブを選ばないよう、隠したあとで開く。
   setupTabs();
   const start = document.querySelector("#start-run");
   start.onclick = () => startRun(start);
   document.querySelector("#language").onchange = fillFrameworks;
+  const rustInstall = document.querySelector("#rust-install");
+  rustInstall.onclick = () => installRust(rustInstall);
+  const autoToggle = document.querySelector("#auto-toggle");
+  autoToggle.onclick = () => switchAuto(autoToggle);
   const resume = document.querySelector("#continue-run");
   resume.onclick = () => act(resume, "/api/continue", {}, "止まったところから続けます。よいですか？");
   const stop = document.querySelector("#stop-run");
@@ -936,6 +1354,18 @@ function setupControl() {
   draft.onclick = () => sendDraft(draft);
   const doImport = document.querySelector("#import");
   doImport.onclick = () => startImport(doImport);
+  const readIssue = document.querySelector("#import-read-issue");
+  readIssue.onclick = () => readImportIssue(readIssue);
+  const specFile = document.querySelector("#spec");
+  specFile.onchange = () => loadSpecFile(specFile);
+  const issueDraft = document.querySelector("#issue-draft");
+  issueDraft.onclick = () => draftFromIssue(issueDraft);
+  const unityRemember = document.querySelector("#unity-remember");
+  unityRemember.onclick = () => rememberUnity(unityRemember);
+  const unityCheck = document.querySelector("#unity-check");
+  unityCheck.onclick = () => startUnity(unityCheck, true);
+  const unitySend = document.querySelector("#unity-send");
+  unitySend.onclick = () => startUnity(unitySend, false);
   updateRunButtons();
 }
 
@@ -965,4 +1395,6 @@ async function start() {
 document.querySelector("#refresh").onclick = refresh;
 toggle("#role-metric", value => { roleMetric = value; renderRoles(shownRuns); });
 toggle("#kind-role", value => { kindRole = value; renderKinds(shownRuns); });
+toggle("#model-metric", value => { modelMetric = value; renderModels(shownRuns); });
+toggle("#model-role", value => { modelRole = value; renderModels(shownRuns); });
 start().catch(error => { document.querySelector("#phase").textContent = error.message; });
